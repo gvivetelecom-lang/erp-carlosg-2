@@ -152,6 +152,11 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
         request.resource.data.saldoPendiente >= 0 &&
         request.resource.data.saldoPendiente < resource.data.saldoPendiente;
+      // Anulación de un pago: restituye el saldo (sin pasar del total de la factura).
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
+        request.resource.data.saldoPendiente > resource.data.saldoPendiente &&
+        request.resource.data.saldoPendiente <= resource.data.total;
       allow delete: if false;
     }
 
@@ -159,7 +164,13 @@ service cloud.firestore {
       // Pago a proveedores. Inmutable (una corrección sería un movimiento inverso).
       allow read: if hasRole(['admin', 'gerencia', 'finanzas']);
       allow create: if hasRole(['admin', 'gerencia', 'finanzas']);
-      allow update, delete: if false;
+      // Solo se puede anular (una vez); el resto del pago no cambia nunca.
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.get('estado', 'vigente') != 'anulado' &&
+        request.resource.data.estado == 'anulado' &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['estado', 'motivoAnulacion', 'anuladoPorId', 'anuladoPorNombre', 'anuladoEn']);
+      allow delete: if false;
     }
 
     match /remisiones/{docId} {
@@ -187,6 +198,12 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
         request.resource.data.saldoPendiente >= 0 &&
         request.resource.data.saldoPendiente < resource.data.saldoPendiente;
+      // Anulación de un cobro: restituye el saldo (sin pasar del total de la venta).
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.estado == 'emitida' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
+        request.resource.data.saldoPendiente > resource.data.saldoPendiente &&
+        request.resource.data.saldoPendiente <= resource.data.total;
       allow delete: if false;
     }
 
@@ -195,7 +212,13 @@ service cloud.firestore {
       // movimiento inverso, no una edición.
       allow read: if hasRole(['admin', 'gerencia', 'finanzas']);
       allow create: if hasRole(['admin', 'gerencia', 'finanzas']);
-      allow update, delete: if false;
+      // Solo se puede anular (una vez); el resto del cobro no cambia nunca.
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.get('estado', 'vigente') != 'anulado' &&
+        request.resource.data.estado == 'anulado' &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['estado', 'motivoAnulacion', 'anuladoPorId', 'anuladoPorNombre', 'anuladoEn']);
+      allow delete: if false;
     }
 
     /* ---------------------------------------------------------- */

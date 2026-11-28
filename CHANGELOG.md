@@ -3,6 +3,32 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.21.0] — Anulación de cobros y de pagos a proveedores
+
+### Agregado
+- Finanzas → Cuentas a cobrar: botón "Anular" en cada cobro (admin y
+  gerencia), con motivo obligatorio. Las ventas vuelven a tener el saldo
+  pendiente, se restituye la deuda del cliente y, si el cobro entró a un
+  banco, se registra el movimiento inverso en esa cuenta.
+- Finanzas → Pagos a proveedores: botón "Anular" en cada pago, con la
+  misma lógica: las facturas recuperan su saldo y se revierte el débito
+  bancario.
+- Los cobros y pagos anulados quedan en el historial con estado
+  "Anulado" (motivo y usuario) y su recibo / comprobante se reimprime con
+  marca "ANULADO". Nada se borra.
+- Movimientos financieros: la anulación deja un asiento inverso.
+- Bancos: nuevos tipos de movimiento "Anulación de cobro" y "Anulación
+  de pago".
+- firestore.rules: cobros y pagos admiten una única anulación; ventas y
+  recepciones pueden recuperar saldo (sin superar su total) solo para
+  admin y gerencia. Hay que republicar las reglas.
+- permissions.js: acciones `finanzas.anular_cobro` y `finanzas.anular_pago`.
+
+### Limitaciones conocidas
+- Un cobro no se puede anular si alguna de sus ventas ya fue anulada.
+- Si el movimiento bancario original ya estaba conciliado, el movimiento
+  inverso queda pendiente de conciliar.
+
 ## [0.20.0] — Salidas de mercadería (obsequios y probadores)
 
 ### Agregado

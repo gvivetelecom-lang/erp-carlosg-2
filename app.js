@@ -3963,6 +3963,16 @@ async function generarReciboCobroPDF({ cobro, modo }) {
   doc.text(`${esPago ? "Pagó" : "Recibió"}: ${cobro.usuarioNombre || "—"}`, R - 42.5, yf + 4, { align: "center" });
   doc.setFontSize(7.5);
   doc.text(esPago ? "Documento interno de control de pagos. No reemplaza a un recibo fiscal." : "Documento interno de control de cobranzas. No reemplaza a un recibo fiscal.", L, 291);
+  if (cobro.estado === "anulado") {
+    doc.setTextColor(215, 215, 215);
+    doc.setFont(undefined, "bold");
+    doc.setFontSize(80);
+    doc.text("ANULADO", 105, 120, { align: "center", angle: 35 });
+    doc.setTextColor(180, 30, 30);
+    doc.setFontSize(9);
+    doc.text(`DOCUMENTO ANULADO — ${cobro.motivoAnulacion || ""}`, L, 284);
+    doc.setTextColor(0);
+  }
   doc.save(`${esPago ? "comprobante-pago" : "recibo"}-${cobro.codigoCobro}.pdf`);
 }
 
@@ -4075,12 +4085,14 @@ function CobroModal({ cliente, usuarioId, usuarioNombre, onClose, onListo }) {
   );
 }
 
-function CuentasCobrarPage({ currentUid, currentUserName }) {
+function CuentasCobrarPage({ currentUid, currentUserName, role }) {
   const clientes = useColeccionSimple("clientes");
   const [cobros, setCobros] = useState([]);
   const [cobrando, setCobrando] = useState(null);
   const [recienCobrado, setRecienCobrado] = useState(null);
+  const [anulando, setAnulando] = useState(null);
   const [toast, setToast] = useState("");
+  const puedeAnular = hasActionAccess(role, "finanzas.anular_cobro");
 
   useEffect(() => {
     const unsub = db.collection("cobros").orderBy("fecha", "desc").limit(100).onSnapshot(
@@ -4132,19 +4144,29 @@ function CuentasCobrarPage({ currentUid, currentUserName }) {
         <div className="card-header"><h3>Últimos cobros</h3></div>
         <div className="table-scroll">
           <table className="data-table">
-            <thead><tr><th>Cobro</th><th>Fecha</th><th>Cliente</th><th>Forma</th><th>Monto</th><th>Ventas</th><th></th></tr></thead>
+            <thead><tr><th>Cobro</th><th>Fecha</th><th>Cliente</th><th>Forma</th><th>Monto</th><th>Ventas</th><th>Estado</th><th></th></tr></thead>
             <tbody>
               {cobros.length === 0 ? (
-                <tr><td colSpan={7} style={{ color: "var(--color-text-soft)" }}>Todavía no hay cobros.</td></tr>
+                <tr><td colSpan={8} style={{ color: "var(--color-text-soft)" }}>Todavía no hay cobros.</td></tr>
               ) : cobros.map((c) => (
-                <tr key={c.id}>
+                <tr key={c.id} style={c.estado === "anulado" ? { opacity: 0.6 } : null}>
                   <td>{c.codigoCobro}</td>
                   <td>{c.fecha && c.fecha.toDate ? c.fecha.toDate().toLocaleString("es-PY") : "—"}</td>
                   <td>{c.clienteNombre}</td>
                   <td>{METODOS_COBRO[c.metodo] || c.metodo}</td>
                   <td>{formatoGs(c.monto)}</td>
                   <td>{(c.imputaciones || []).map((x) => x.codigoVenta).join(", ")}</td>
-                  <td><button className="icon-btn" onClick={() => generarReciboCobroPDF({ cobro: c })}>Recibo</button></td>
+                  <td>
+                    {c.estado === "anulado"
+                      ? <span className="status-pill inactive" title={`${c.anuladoPorNombre || ""}: ${c.motivoAnulacion || ""}`}>Anulado</span>
+                      : <span className="status-pill active">Vigente</span>}
+                  </td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="icon-btn" onClick={() => generarReciboCobroPDF({ cobro: c })}>Recibo</button>
+                      {puedeAnular && c.estado !== "anulado" ? <button className="icon-btn" onClick={() => setAnulando(c)}>Anular</button> : null}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -4159,6 +4181,21 @@ function CuentasCobrarPage({ currentUid, currentUserName }) {
           usuarioNombre={currentUserName}
           onClose={() => setCobrando(null)}
           onListo={(cobro) => { setCobrando(null); setRecienCobrado(cobro); }}
+        />
+      ) : null}
+
+      {anulando ? (
+        <AnularDocumentoModal
+          titulo={`Anular cobro ${anulando.codigoCobro}`}
+          resumen={`${formatoGs(anulando.monto)} · ${anulando.clienteNombre}`}
+          aviso={`Las ventas ${(anulando.imputaciones || []).map((x) => x.codigoVenta).join(", ")} vuelven a tener ese saldo pendiente y la deuda del cliente se restituye.${anulando.cuentaBancariaId ? " También se revierte el ingreso en la cuenta bancaria." : ""}`}
+          onClose={() => setAnulando(null)}
+          onConfirmar={async (motivo) => {
+            await anularCobro({ cobroId: anulando.id, motivo, usuarioId: currentUid, usuarioNombre: currentUserName });
+            setAnulando(null);
+            setToast("Cobro anulado.");
+            setTimeout(() => setToast(""), 3000);
+          }}
         />
       ) : null}
 
@@ -4306,6 +4343,8 @@ function generarComprobantePagoPDF({ pago }) {
       monto: pago.monto,
       metodo: pago.metodo,
       observaciones: pago.observaciones,
+      estado: pago.estado,
+      motivoAnulacion: pago.motivoAnulacion,
       usuarioNombre: pago.usuarioNombre,
       fecha: pago.fecha,
       fechaLocal: pago.fechaLocal,
@@ -4409,12 +4448,15 @@ function PagoProveedorModal({ proveedor, facturas, usuarioId, usuarioNombre, onC
   );
 }
 
-function PagosProveedoresPage({ currentUid, currentUserName }) {
+function PagosProveedoresPage({ currentUid, currentUserName, role }) {
   const proveedores = useColeccionSimple("proveedores");
   const [facturas, setFacturas] = useState([]);   // recepciones a crédito con saldo
   const [pagos, setPagos] = useState([]);
   const [pagando, setPagando] = useState(null);
   const [recienPagado, setRecienPagado] = useState(null);
+  const [anulando, setAnulando] = useState(null);
+  const [toast, setToast] = useState("");
+  const puedeAnular = hasActionAccess(role, "finanzas.anular_pago");
 
   useEffect(() => {
     const u1 = db.collection("recepciones").where("condicion", "==", "credito").onSnapshot(
@@ -4485,19 +4527,29 @@ function PagosProveedoresPage({ currentUid, currentUserName }) {
         <div className="card-header"><h3>Últimos pagos</h3></div>
         <div className="table-scroll">
           <table className="data-table">
-            <thead><tr><th>Pago</th><th>Fecha</th><th>Proveedor</th><th>Forma</th><th>Monto</th><th>Facturas</th><th></th></tr></thead>
+            <thead><tr><th>Pago</th><th>Fecha</th><th>Proveedor</th><th>Forma</th><th>Monto</th><th>Facturas</th><th>Estado</th><th></th></tr></thead>
             <tbody>
               {pagos.length === 0 ? (
-                <tr><td colSpan={7} style={{ color: "var(--color-text-soft)" }}>Todavía no hay pagos.</td></tr>
+                <tr><td colSpan={8} style={{ color: "var(--color-text-soft)" }}>Todavía no hay pagos.</td></tr>
               ) : pagos.map((p) => (
-                <tr key={p.id}>
+                <tr key={p.id} style={p.estado === "anulado" ? { opacity: 0.6 } : null}>
                   <td>{p.codigoPago}</td>
                   <td>{p.fecha && p.fecha.toDate ? p.fecha.toDate().toLocaleString("es-PY") : "—"}</td>
                   <td>{p.proveedorNombre}</td>
                   <td>{METODOS_PAGO_PROV[p.metodo] || p.metodo}</td>
                   <td>{formatoGs(p.monto)}</td>
                   <td>{(p.imputaciones || []).map((x) => x.codigoRecepcion).join(", ")}</td>
-                  <td><button className="icon-btn" onClick={() => generarComprobantePagoPDF({ pago: p })}>Comprobante</button></td>
+                  <td>
+                    {p.estado === "anulado"
+                      ? <span className="status-pill inactive" title={`${p.anuladoPorNombre || ""}: ${p.motivoAnulacion || ""}`}>Anulado</span>
+                      : <span className="status-pill active">Vigente</span>}
+                  </td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="icon-btn" onClick={() => generarComprobantePagoPDF({ pago: p })}>Comprobante</button>
+                      {puedeAnular && p.estado !== "anulado" ? <button className="icon-btn" onClick={() => setAnulando(p)}>Anular</button> : null}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -4516,6 +4568,22 @@ function PagosProveedoresPage({ currentUid, currentUserName }) {
         />
       ) : null}
 
+      {anulando ? (
+        <AnularDocumentoModal
+          titulo={`Anular pago ${anulando.codigoPago}`}
+          resumen={`${formatoGs(anulando.monto)} · ${anulando.proveedorNombre}`}
+          aviso={`Las facturas ${(anulando.imputaciones || []).map((x) => x.codigoRecepcion).join(", ")} vuelven a tener ese saldo pendiente de pago.${anulando.cuentaBancariaId ? " También se revierte el débito en la cuenta bancaria." : ""}`}
+          onClose={() => setAnulando(null)}
+          onConfirmar={async (motivo) => {
+            await anularPagoProveedor({ pagoId: anulando.id, motivo, usuarioId: currentUid, usuarioNombre: currentUserName });
+            setAnulando(null);
+            setToast("Pago anulado.");
+            setTimeout(() => setToast(""), 3000);
+          }}
+        />
+      ) : null}
+      {toast ? <div className="toast">{toast}</div> : null}
+
       {recienPagado ? (
         <div className="modal-backdrop">
           <div className="modal">
@@ -4530,6 +4598,174 @@ function PagosProveedoresPage({ currentUid, currentUserName }) {
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Anulación de cobros y de pagos a proveedores (v0.21.0)              */
+/* Operación inversa: restituye los saldos de las ventas / facturas,   */
+/* revierte el movimiento bancario (si lo hubo) y deja constancia.     */
+/* El documento original no se borra: queda marcado como anulado.      */
+/* ------------------------------------------------------------------ */
+
+async function anularCobro({ cobroId, motivo, usuarioId, usuarioNombre }) {
+  const cobroRef = db.collection("cobros").doc(cobroId);
+  const movRef = db.collection("movimientosFinancieros").doc();
+
+  await db.runTransaction(async (tx) => {
+    const cobroDoc = await tx.get(cobroRef);
+    if (!cobroDoc.exists) throw new Error("El cobro ya no existe.");
+    const c = cobroDoc.data();
+    if (c.estado === "anulado") throw new Error("Este cobro ya está anulado.");
+
+    const ventaRefs = (c.imputaciones || []).map((x) => db.collection("ventas").doc(x.ventaId));
+    const ventaDocs = await Promise.all(ventaRefs.map((r) => tx.get(r)));
+    const clienteRef = db.collection("clientes").doc(c.clienteId);
+    const clienteDoc = await tx.get(clienteRef);
+    const ctxBanco = c.cuentaBancariaId ? await leerContextoBanco(tx, [c.cuentaBancariaId], { permitirInactivas: true }) : null;
+
+    ventaDocs.forEach((vd) => {
+      if (!vd.exists) throw new Error("Una de las ventas del cobro ya no existe.");
+      if (vd.data().estado !== "emitida") {
+        throw new Error(`La venta ${vd.data().codigoVenta} está anulada: este cobro ya no se puede anular desde acá.`);
+      }
+    });
+
+    ventaDocs.forEach((vd, i) => {
+      tx.update(ventaRefs[i], {
+        saldoPendiente: (vd.data().saldoPendiente || 0) + c.imputaciones[i].monto,
+        actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
+      });
+    });
+    if (clienteDoc.exists) {
+      tx.update(clienteRef, {
+        saldoPendiente: (clienteDoc.data().saldoPendiente || 0) + c.monto,
+        actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+    if (ctxBanco) {
+      escribirMovBanco(tx, ctxBanco, c.cuentaBancariaId, {
+        tipo: "anulacion_cobro", signo: -1, monto: c.monto, concepto: `Anulación de cobro ${c.codigoCobro} · ${c.clienteNombre}`,
+        origen: "anulacion_cobro", origenId: cobroId, usuarioId, usuarioNombre,
+      });
+    }
+    tx.set(movRef, {
+      tipo: "egreso",
+      origen: "anulacion_cobro",
+      cobroId,
+      codigoCobro: c.codigoCobro,
+      clienteId: c.clienteId,
+      concepto: `Anulación de cobro ${c.codigoCobro} · ${c.clienteNombre}`,
+      monto: c.monto,
+      metodo: c.metodo,
+      cuentaBancariaId: c.cuentaBancariaId || null,
+      usuarioId,
+      usuarioNombre,
+      fecha: firebase.firestore.FieldValue.serverTimestamp(),
+    });
+    tx.update(cobroRef, {
+      estado: "anulado",
+      motivoAnulacion: motivo,
+      anuladoPorId: usuarioId,
+      anuladoPorNombre: usuarioNombre,
+      anuladoEn: firebase.firestore.FieldValue.serverTimestamp(),
+    });
+  });
+}
+
+async function anularPagoProveedor({ pagoId, motivo, usuarioId, usuarioNombre }) {
+  const pagoRef = db.collection("pagosProveedores").doc(pagoId);
+  const movRef = db.collection("movimientosFinancieros").doc();
+
+  await db.runTransaction(async (tx) => {
+    const pagoDoc = await tx.get(pagoRef);
+    if (!pagoDoc.exists) throw new Error("El pago ya no existe.");
+    const p = pagoDoc.data();
+    if (p.estado === "anulado") throw new Error("Este pago ya está anulado.");
+
+    const recRefs = (p.imputaciones || []).map((x) => db.collection("recepciones").doc(x.recepcionId));
+    const recDocs = await Promise.all(recRefs.map((r) => tx.get(r)));
+    const ctxBanco = p.cuentaBancariaId ? await leerContextoBanco(tx, [p.cuentaBancariaId], { permitirInactivas: true }) : null;
+
+    recDocs.forEach((rd) => {
+      if (!rd.exists) throw new Error("Una de las facturas del pago ya no existe.");
+    });
+
+    recDocs.forEach((rd, i) => {
+      tx.update(recRefs[i], {
+        saldoPendiente: (rd.data().saldoPendiente || 0) + p.imputaciones[i].monto,
+        actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
+      });
+    });
+    if (ctxBanco) {
+      escribirMovBanco(tx, ctxBanco, p.cuentaBancariaId, {
+        tipo: "anulacion_pago", signo: 1, monto: p.monto, concepto: `Anulación de pago ${p.codigoPago} · ${p.proveedorNombre}`,
+        origen: "anulacion_pago", origenId: pagoId, usuarioId, usuarioNombre,
+      });
+    }
+    tx.set(movRef, {
+      tipo: "ingreso",
+      origen: "anulacion_pago",
+      pagoId,
+      codigoPago: p.codigoPago,
+      proveedorId: p.proveedorId,
+      concepto: `Anulación de pago ${p.codigoPago} · ${p.proveedorNombre}`,
+      monto: p.monto,
+      metodo: p.metodo,
+      cuentaBancariaId: p.cuentaBancariaId || null,
+      usuarioId,
+      usuarioNombre,
+      fecha: firebase.firestore.FieldValue.serverTimestamp(),
+    });
+    tx.update(pagoRef, {
+      estado: "anulado",
+      motivoAnulacion: motivo,
+      anuladoPorId: usuarioId,
+      anuladoPorNombre: usuarioNombre,
+      anuladoEn: firebase.firestore.FieldValue.serverTimestamp(),
+    });
+  });
+}
+
+/** Ventana de confirmación con motivo, común a cobros y pagos. */
+function AnularDocumentoModal({ titulo, resumen, aviso, onClose, onConfirmar }) {
+  const [motivo, setMotivo] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const confirmar = async () => {
+    setError("");
+    if (motivo.trim().length < 3) return setError("Escribí el motivo de la anulación.");
+    setSaving(true);
+    try {
+      await onConfirmar(motivo.trim());
+    } catch (err) {
+      console.error(err);
+      setError(err.message || "No se pudo anular.");
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <div className="modal">
+        <div className="modal-header">
+          <h3>{titulo}</h3>
+          <button type="button" className="modal-close" onClick={onClose}>×</button>
+        </div>
+        <div className="modal-body">
+          {error ? <div className="form-error">{error}</div> : null}
+          <p style={{ marginTop: 0, fontWeight: 600 }}>{resumen}</p>
+          <p style={{ fontSize: 13, color: "var(--color-text-soft)" }}>{aviso}</p>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Motivo de la anulación</label>
+            <input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej: cobro cargado al cliente equivocado, error de monto..." autoFocus />
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={onClose}>Cancelar</button>
+          <button type="button" className="btn btn-primary" style={{ width: "auto" }} disabled={saving} onClick={confirmar}>{saving ? "Anulando..." : "Anular"}</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -5255,6 +5491,8 @@ const TIPOS_MOV_BANCARIO = {
   transferencia_salida: "Transferencia enviada",
   cobro: "Cobro de cliente",
   pago: "Pago a proveedor",
+  anulacion_cobro: "Anulación de cobro",
+  anulacion_pago: "Anulación de pago",
 };
 
 function useCuentasBancarias() {
@@ -5273,7 +5511,7 @@ function useCuentasBancarias() {
  * Lee (dentro de una transacción) las cuentas bancarias indicadas y el
  * contador de movimientos. Debe llamarse ANTES de cualquier escritura.
  */
-async function leerContextoBanco(tx, cuentaIds) {
+async function leerContextoBanco(tx, cuentaIds, opciones) {
   const contadorRef = db.collection("contadores").doc("movimientosBancarios");
   const contadorDoc = await tx.get(contadorRef);
   const cuentas = {};
@@ -5281,7 +5519,7 @@ async function leerContextoBanco(tx, cuentaIds) {
     const ref = db.collection("cuentasBancarias").doc(id);
     const doc = await tx.get(ref);
     if (!doc.exists) throw new Error("La cuenta bancaria ya no existe.");
-    if (doc.data().activo === false) throw new Error(`La cuenta ${doc.data().nombre} está inactiva.`);
+    if (doc.data().activo === false && !(opciones && opciones.permitirInactivas)) throw new Error(`La cuenta ${doc.data().nombre} está inactiva.`);
     cuentas[id] = { ref, data: doc.data(), saldo: doc.data().saldo || 0 };
   }
   return { contadorRef, ultimo: contadorDoc.exists ? contadorDoc.data().ultimo || 0 : 0, cuentas };
@@ -7116,11 +7354,11 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
     return <BancosPage currentUid={currentUid} currentUserName={currentUserName} role={role} empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} />;
   }
   if (moduleKey === "finanzas" && pageKey === "pagos") {
-    return <PagosProveedoresPage currentUid={currentUid} currentUserName={currentUserName} />;
+    return <PagosProveedoresPage currentUid={currentUid} currentUserName={currentUserName} role={role} />;
   }
 
   if (moduleKey === "finanzas" && pageKey === "cuentas-cobrar") {
-    return <CuentasCobrarPage currentUid={currentUid} currentUserName={currentUserName} />;
+    return <CuentasCobrarPage currentUid={currentUid} currentUserName={currentUserName} role={role} />;
   }
 
   if (moduleKey === "facturacion" && pageKey === "pos") {
