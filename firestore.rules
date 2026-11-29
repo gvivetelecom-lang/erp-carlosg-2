@@ -142,6 +142,25 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /inventarios/{docId} {
+      // Toma de inventario físico. Se cuenta en 'borrador' (admin, gerencia
+      // y depósito); solo admin/gerencia lo cierran, y un inventario
+      // cerrado nunca se vuelve a modificar.
+      allow read: if hasRole(['admin', 'gerencia', 'deposito']);
+      allow create: if hasRole(['admin', 'gerencia', 'deposito']) &&
+        request.resource.data.estado == 'borrador';
+      allow update: if hasRole(['admin', 'gerencia', 'deposito']) &&
+        resource.data.estado == 'borrador' &&
+        request.resource.data.estado == 'borrador' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['items', 'actualizadoEn']);
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.estado == 'borrador' &&
+        request.resource.data.estado == 'cerrado' &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['estado', 'items', 'totalContados', 'totalConDiferencia', 'unidadesFaltantes', 'unidadesSobrantes', 'valorFaltante', 'valorSobrante', 'itemsSinCosto', 'cerradoPorId', 'cerradoPorNombre', 'cerradoEn']);
+      allow delete: if hasRole(['admin', 'gerencia', 'deposito']) && resource.data.estado == 'borrador';
+    }
+
     match /ordenesCompra/{docId} {
       // Pedido al proveedor. Se puede actualizar (estado y cantidades
       // recibidas, por una recepción o una anulación) pero nunca borrar.

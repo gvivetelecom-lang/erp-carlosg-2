@@ -83,6 +83,7 @@ const MENU = [
       { key: "depositos", label: "Depósitos" },
       { key: "traslados", label: "Traslado de mercadería" },
       { key: "salidas", label: "Salidas (obsequios y probadores)" },
+      { key: "inventario", label: "Toma de inventario" },
       { key: "movimientos", label: "Movimientos de stock" },
     ],
   },
@@ -7838,6 +7839,634 @@ function InformeComprasPage({ empresaNombre, logoDataUrl }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Stock · Toma de inventario físico (v0.26.0)                          */
+/* Se arma una planilla por depósito (y opcionalmente marca/categoría), */
+/* se carga el conteo físico y, al aprobarse, el sistema compara contra */
+/* el stock vigente y genera los movimientos de ajuste. Deja un acta    */
+/* A4 para el legajo. Los productos sin conteo no se tocan.             */
+/* ------------------------------------------------------------------ */
+
+const MAX_AJUSTES_POR_INVENTARIO = 220; // límite de escrituras de una transacción de Firestore
+
+async function crearInventario({ depositoId, depositoNombre, marcaId, marcaNombre, categoriaId, categoriaNombre, observaciones, productos, usuarioId, usuarioNombre }) {
+  if (!depositoId) throw new Error("Elegí el depósito.");
+  if (!productos || productos.length === 0) throw new Error("No hay productos para ese alcance.");
+  const contadorRef = db.collection("contadores").doc("inventarios");
+  const invRef = db.collection("inventarios").doc();
+  let resultado = null;
+  await db.runTransaction(async (tx) => {
+    const contadorDoc = await tx.get(contadorRef);
+    const siguiente = (contadorDoc.exists ? contadorDoc.data().ultimo || 0 : 0) + 1;
+    const codigoInventario = "INV-" + String(siguiente).padStart(6, "0");
+    const doc = {
+      codigoInventario,
+      estado: "borrador",
+      depositoId,
+      depositoNombre: depositoNombre || null,
+      marcaId: marcaId || null,
+      marcaNombre: marcaNombre || null,
+      categoriaId: categoriaId || null,
+      categoriaNombre: categoriaNombre || null,
+      observaciones: observaciones ? observaciones.trim() : null,
+      items: productos.map((p) => ({
+        productoId: p.id,
+        codigoInterno: p.codigoInterno || "",
+        nombreProducto: p.nombre || "",
+        contado: null,
+      })),
+      totalProductos: productos.length,
+      usuarioId,
+      usuarioNombre,
+    };
+    tx.set(contadorRef, { ultimo: siguiente }, { merge: true });
+    tx.set(invRef, { ...doc, fecha: firebase.firestore.FieldValue.serverTimestamp() });
+    resultado = { id: invRef.id, ...doc };
+  });
+  return resultado;
+}
+
+function itemsConConteos(items, conteos) {
+  return (items || []).map((it) => {
+    const v = conteos[it.productoId];
+    return { ...it, contado: v === "" || v === undefined || v === null ? null : Number(v) };
+  });
+}
+
+async function guardarConteoInventario({ inventarioId, items, conteos }) {
+  await db.collection("inventarios").doc(inventarioId).update({
+    items: itemsConConteos(items, conteos),
+    actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
+async function cerrarInventario({ inventarioId, conteos, usuarioId, usuarioNombre }) {
+  const invRef = db.collection("inventarios").doc(inventarioId);
+  const contadorMovRef = db.collection("contadores").doc("movimientosStock");
+  let resultado = null;
+
+  await db.runTransaction(async (tx) => {
+    const invDoc = await tx.get(invRef);
+    if (!invDoc.exists) throw new Error("El inventario ya no existe.");
+    const inv = invDoc.data();
+    if (inv.estado !== "borrador") throw new Error("Este inventario ya fue cerrado.");
+    const items = itemsConConteos(inv.items, conteos);
+    if (items.some((it) => it.contado !== null && (!Number.isInteger(it.contado) || it.contado < 0))) {
+      throw new Error("Los conteos deben ser números enteros iguales o mayores a 0.");
+    }
+    const contados = items.filter((it) => it.contado !== null);
+    if (contados.length === 0) throw new Error("Cargá el conteo de al menos un producto.");
+
+    const productoRefs = contados.map((it) => db.collection("productos").doc(it.productoId));
+    const productoDocs = await Promise.all(productoRefs.map((r) => tx.get(r)));
+    const contadorMovDoc = await tx.get(contadorMovRef);
+    let siguienteMov = contadorMovDoc.exists ? contadorMovDoc.data().ultimo || 0 : 0;
+    const dep = inv.depositoId;
+    const ahora = firebase.firestore.FieldValue.serverTimestamp();
+
+    const finales = [];
+    const ajustes = [];
+    contados.forEach((it, i) => {
+      const pd = productoDocs[i];
+      if (!pd.exists) { finales.push({ ...it, sistema: 0, diferencia: 0, costoUnitario: null, valorDiferencia: null, sinProducto: true }); return; }
+      const pdata = pd.data();
+      const sistema = (pdata.stockPorDeposito || {})[dep] || 0;
+      const diferencia = it.contado - sistema;
+      const costo = typeof pdata.costoUltimo === "number" ? pdata.costoUltimo : null;
+      const fin = { ...it, sistema, diferencia, costoUnitario: costo, valorDiferencia: costo !== null ? diferencia * costo : null };
+      finales.push(fin);
+      if (diferencia !== 0) ajustes.push({ it: fin, ref: productoRefs[i], pdata });
+    });
+    if (ajustes.length > MAX_AJUSTES_POR_INVENTARIO) {
+      throw new Error(`Este inventario genera ${ajustes.length} ajustes y el máximo por cierre es ${MAX_AJUSTES_POR_INVENTARIO}. Dividilo por marca o categoría.`);
+    }
+
+    ajustes.forEach(({ it, ref, pdata }) => {
+      const stockPorDeposito = { ...(pdata.stockPorDeposito || {}) };
+      stockPorDeposito[dep] = it.contado;
+      const stockTotal = Object.values(stockPorDeposito).reduce((a, b) => a + b, 0);
+      tx.update(ref, { stockPorDeposito, stockTotal, actualizadoEn: ahora });
+      siguienteMov += 1;
+      tx.set(db.collection("movimientosStock").doc(), {
+        codigoMovimiento: "M-" + String(siguienteMov).padStart(6, "0"),
+        tipo: "ajuste",
+        productoId: it.productoId,
+        depositoOrigenId: it.diferencia < 0 ? dep : null,
+        depositoDestinoId: it.diferencia > 0 ? dep : null,
+        cantidad: Math.abs(it.diferencia),
+        signo: it.diferencia > 0 ? 1 : -1,
+        motivo: `Inventario ${inv.codigoInventario}: ${it.diferencia > 0 ? "sobrante" : "faltante"}`,
+        inventarioId,
+        codigoInventario: inv.codigoInventario,
+        usuarioId,
+        usuarioNombre,
+        fecha: ahora,
+      });
+    });
+    if (ajustes.length > 0) tx.set(contadorMovRef, { ultimo: siguienteMov }, { merge: true });
+
+    const porId = {};
+    finales.forEach((f) => { porId[f.productoId] = f; });
+    const itemsFinales = items.map((it) => porId[it.productoId] || it);
+    const faltantes = finales.filter((f) => f.diferencia < 0);
+    const sobrantes = finales.filter((f) => f.diferencia > 0);
+    const totales = {
+      totalContados: contados.length,
+      totalConDiferencia: ajustes.length,
+      unidadesFaltantes: faltantes.reduce((a, f) => a - f.diferencia, 0),
+      unidadesSobrantes: sobrantes.reduce((a, f) => a + f.diferencia, 0),
+      valorFaltante: faltantes.reduce((a, f) => a - (f.valorDiferencia || 0), 0),
+      valorSobrante: sobrantes.reduce((a, f) => a + (f.valorDiferencia || 0), 0),
+      itemsSinCosto: finales.filter((f) => f.diferencia !== 0 && f.costoUnitario === null).length,
+    };
+    const cierre = { estado: "cerrado", items: itemsFinales, ...totales, cerradoPorId: usuarioId, cerradoPorNombre: usuarioNombre, cerradoEn: ahora };
+    tx.update(invRef, cierre);
+    resultado = { id: inventarioId, ...inv, ...cierre, cerradoEn: null };
+  });
+  return resultado;
+}
+
+async function generarInventarioPDF({ inv, modo }) {
+  const esActa = modo === "acta";
+  let empresa = {};
+  try {
+    const cfg = await db.collection("configuracion").doc("general").get();
+    if (cfg.exists) empresa = cfg.data();
+  } catch (e) { console.warn(e); }
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const L = 10, R = 200, ANCHO = R - L, PIE_Y = 287;
+  const nf = (v) => Number(v || 0).toLocaleString("es-PY");
+  const p2 = (x) => String(x).padStart(2, "0");
+  const wEtq = (etq) => { doc.setFont(undefined, "bold"); return doc.getTextWidth(etq) + 2; };
+  const fechaDe = (t) => (t && t.toDate ? t.toDate() : null);
+  const fmtF = (d) => (d ? `${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()} ${p2(d.getHours())}:${p2(d.getMinutes())}` : "—");
+
+  doc.setLineWidth(0.3);
+  doc.setDrawColor(0);
+  doc.rect(L, 10, ANCHO, 6);
+  doc.setFont(undefined, "bold");
+  doc.setFontSize(8.5);
+  doc.text(esActa ? "ACTA DE TOMA DE INVENTARIO — DOCUMENTO INTERNO SIN VALIDEZ FISCAL" : "PLANILLA DE CONTEO FÍSICO — DOCUMENTO INTERNO", (L + R) / 2, 14.2, { align: "center" });
+
+  const yEmp = 16, altoEmp = 22, xDiv = 135;
+  doc.rect(L, yEmp, ANCHO, altoEmp);
+  doc.line(xDiv, yEmp, xDiv, yEmp + altoEmp);
+  doc.setFontSize(11);
+  doc.text(empresa.empresaNombre || "", L + 3, yEmp + 8);
+  doc.setFontSize(8);
+  doc.setFont(undefined, "normal");
+  if (empresa.empresaRuc) doc.text(`RUC: ${empresa.empresaRuc}`, L + 3, yEmp + 14);
+  doc.setFont(undefined, "bold");
+  doc.setFontSize(10.5);
+  doc.text("TOMA DE INVENTARIO", xDiv + 4, yEmp + 9);
+  doc.setFontSize(12);
+  doc.text(inv.codigoInventario, xDiv + 4, yEmp + 17);
+
+  const yDat = yEmp + altoEmp + 1.5;
+  let yc = yDat + 5;
+  doc.setFontSize(8.5);
+  const alcance = [inv.marcaNombre ? `Marca: ${inv.marcaNombre}` : null, inv.categoriaNombre ? `Categoría: ${inv.categoriaNombre}` : null].filter(Boolean).join(" · ") || "Todos los productos del depósito";
+  const bloque = [];
+  const linea = (etq, val) => {
+    if (val === null || val === undefined || val === "") return;
+    bloque.push({ etq, lines: doc.splitTextToSize(String(val), ANCHO - 10 - wEtq(etq)) });
+  };
+  linea("Depósito:", inv.depositoNombre);
+  linea("Alcance:", alcance);
+  linea("Fecha de la planilla:", fmtF(fechaDe(inv.fecha) || inv.fechaLocal));
+  if (esActa) linea("Fecha de cierre:", fmtF(fechaDe(inv.cerradoEn) || inv.cerradoLocal));
+  linea("Planilla creada por:", inv.usuarioNombre);
+  if (esActa) linea("Aprobado y ajustado por:", inv.cerradoPorNombre);
+  linea("Observaciones:", inv.observaciones);
+  const altoDat = 4 + bloque.reduce((a, b) => a + 4.2 * b.lines.length, 0) + 2;
+  doc.rect(L, yDat, ANCHO, altoDat);
+  bloque.forEach((b) => {
+    const x = L + 3 + wEtq(b.etq);
+    doc.setFont(undefined, "bold"); doc.text(b.etq, L + 3, yc);
+    doc.setFont(undefined, "normal"); doc.text(b.lines, x, yc);
+    yc += 4.2 * b.lines.length;
+  });
+
+  const estilos = { fontSize: 8, cellPadding: 1.5, lineColor: [0, 0, 0], lineWidth: 0.2, textColor: 0, valign: "middle" };
+  const items = inv.items || [];
+  if (!esActa) {
+    doc.autoTable({
+      startY: yDat + altoDat + 3,
+      head: [["N°", "Código", "Producto", "Conteo físico", "Observación"]],
+      body: items.map((it, i) => [String(i + 1), it.codigoInterno || "", it.nombreProducto || "", "", ""]),
+      theme: "grid",
+      margin: { left: L, right: 210 - R, bottom: 297 - PIE_Y + 4 },
+      styles: { ...estilos, minCellHeight: 7 },
+      headStyles: { fillColor: [235, 235, 235], textColor: 0, halign: "center", fontStyle: "bold" },
+      columnStyles: { 0: { cellWidth: 10, halign: "center" }, 1: { cellWidth: 24 }, 3: { cellWidth: 28 }, 4: { cellWidth: 40 } },
+    });
+  } else {
+    const contados = items.filter((it) => it.contado !== null && it.contado !== undefined);
+    doc.autoTable({
+      startY: yDat + altoDat + 3,
+      head: [["N°", "Código", "Producto", "Sistema", "Contado", "Diferencia", "Valor dif. (Gs.)"]],
+      body: contados.map((it, i) => [
+        String(i + 1), it.codigoInterno || "", it.nombreProducto || "", nf(it.sistema), nf(it.contado),
+        (it.diferencia > 0 ? "+" : "") + nf(it.diferencia),
+        it.valorDiferencia !== null && it.valorDiferencia !== undefined ? (it.valorDiferencia > 0 ? "+" : "") + nf(it.valorDiferencia) : "—",
+      ]),
+      foot: [
+        ["", "", "Productos contados: " + nf(inv.totalContados) + " · Con diferencia: " + nf(inv.totalConDiferencia), "", "", "", ""],
+        ["", "", "Faltantes (unidades / valor al costo)", "", "", "-" + nf(inv.unidadesFaltantes), "-" + nf(inv.valorFaltante)],
+        ["", "", "Sobrantes (unidades / valor al costo)", "", "", "+" + nf(inv.unidadesSobrantes), "+" + nf(inv.valorSobrante)],
+      ],
+      showFoot: "lastPage",
+      theme: "grid",
+      margin: { left: L, right: 210 - R, bottom: 297 - PIE_Y + 4 },
+      styles: estilos,
+      headStyles: { fillColor: [235, 235, 235], textColor: 0, halign: "center", fontStyle: "bold" },
+      footStyles: { fillColor: [245, 245, 245], textColor: 0, fontStyle: "bold" },
+      columnStyles: { 0: { cellWidth: 10, halign: "center" }, 1: { cellWidth: 22 }, 3: { cellWidth: 18, halign: "right" }, 4: { cellWidth: 18, halign: "right" }, 5: { cellWidth: 20, halign: "right" }, 6: { cellWidth: 30, halign: "right" } },
+      didParseCell: (d) => {
+        if (d.section === "foot" && d.row.index === 0 && d.column.index === 2) d.cell.colSpan = 5;
+        if (d.section === "foot" && d.column.index >= 5) d.cell.styles.halign = "right";
+        if (d.section === "body" && d.column.index >= 5 && String(d.cell.raw).startsWith("-")) d.cell.styles.textColor = [170, 30, 30];
+      },
+    });
+  }
+
+  let yC = doc.lastAutoTable.finalY + 4;
+  if (yC + 50 > PIE_Y) { doc.addPage(); yC = 20; }
+  doc.setFontSize(8);
+  doc.setFont(undefined, "normal");
+  if (esActa) {
+    const nota = [
+      "Los ajustes se aplicaron contra el stock vigente del depósito al momento del cierre; los productos sin conteo no se modificaron.",
+      inv.itemsSinCosto > 0 ? `${inv.itemsSinCosto} producto(s) con diferencia no tienen costo cargado y no se valorizan.` : null,
+    ].filter(Boolean);
+    doc.text(doc.splitTextToSize(nota.join(" "), ANCHO), L, yC);
+    yC += 4.2 * doc.splitTextToSize(nota.join(" "), ANCHO).length + 2;
+  }
+  const yFirma = Math.max(yC + 20, PIE_Y - 28);
+  const n = esActa ? 3 : 2;
+  const ancho = (ANCHO - 8 * (n - 1)) / n;
+  (esActa ? ["Contado por", "Supervisado por", "Aprobado por"] : ["Contado por", "Revisado por"]).forEach((etq, i) => {
+    const x = L + i * (ancho + 8);
+    doc.line(x, yFirma, x + ancho, yFirma);
+    doc.setFont(undefined, "bold");
+    doc.text(etq, x + ancho / 2, yFirma + 4, { align: "center" });
+  });
+
+  const total = doc.getNumberOfPages();
+  for (let i = 1; i <= total; i++) {
+    doc.setPage(i);
+    doc.setFont(undefined, "normal");
+    doc.setFontSize(7);
+    doc.setTextColor(110, 103, 96);
+    doc.text("Documento interno para el legajo administrativo. No es una factura ni tiene validez fiscal.", L, 291);
+    doc.text(`${inv.codigoInventario} · Página ${i} de ${total}`, R, 291, { align: "right" });
+    doc.setTextColor(0);
+  }
+  doc.save(`${esActa ? "acta-inventario" : "planilla-inventario"}-${inv.codigoInventario}.pdf`);
+}
+
+function InventarioNuevoModal({ depositos, marcas, categorias, productos, usuarioNombre, onClose, onCrear }) {
+  const [depositoId, setDepositoId] = useState("");
+  const [marcaId, setMarcaId] = useState("");
+  const [categoriaId, setCategoriaId] = useState("");
+  const [soloConStock, setSoloConStock] = useState(false);
+  const [observaciones, setObservaciones] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const alcance = productos.filter((p) => {
+    if (p.activo === false) return false;
+    if (marcaId && p.marcaId !== marcaId) return false;
+    if (categoriaId && p.categoriaId !== categoriaId) return false;
+    if (soloConStock && !((p.stockPorDeposito || {})[depositoId] > 0)) return false;
+    return true;
+  }).sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es"));
+
+  const crear = async () => {
+    setError("");
+    if (!depositoId) return setError("Elegí el depósito.");
+    if (alcance.length === 0) return setError("No hay productos para ese alcance.");
+    setSaving(true);
+    try {
+      const nombre = (lista, id) => ((lista.find((x) => x.id === id) || {}).nombre) || null;
+      await onCrear({
+        depositoId, depositoNombre: nombre(depositos, depositoId),
+        marcaId, marcaNombre: nombre(marcas, marcaId), categoriaId, categoriaNombre: nombre(categorias, categoriaId),
+        observaciones, productos: alcance,
+      });
+    } catch (err) {
+      console.error(err);
+      setError(err.message || "No se pudo crear la planilla.");
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal">
+        <div className="modal-header"><h3>Nueva toma de inventario</h3><button type="button" className="modal-close" onClick={onClose}>×</button></div>
+        <div className="modal-body">
+          <div className="field">
+            <label>Depósito a contar</label>
+            <select value={depositoId} onChange={(e) => setDepositoId(e.target.value)}>
+              <option value="">Elegir...</option>
+              {depositos.filter((d) => d.activo !== false).map((d) => <option key={d.id} value={d.id}>{d.nombre}</option>)}
+            </select>
+          </div>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+            <div className="field" style={{ flex: "1 1 180px" }}>
+              <label>Marca (opcional)</label>
+              <select value={marcaId} onChange={(e) => setMarcaId(e.target.value)}>
+                <option value="">Todas</option>
+                {marcas.map((m) => <option key={m.id} value={m.id}>{m.nombre}</option>)}
+              </select>
+            </div>
+            <div className="field" style={{ flex: "1 1 180px" }}>
+              <label>Categoría (opcional)</label>
+              <select value={categoriaId} onChange={(e) => setCategoriaId(e.target.value)}>
+                <option value="">Todas</option>
+                {categorias.map((c) => <option key={c.id} value={c.id}>{c.nombre}</option>)}
+              </select>
+            </div>
+          </div>
+          <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, marginBottom: 12 }}>
+            <input type="checkbox" checked={soloConStock} onChange={(e) => setSoloConStock(e.target.checked)} />
+            Solo productos que el sistema muestra con stock en ese depósito
+          </label>
+          <div className="field">
+            <label>Observaciones (opcional)</label>
+            <input value={observaciones} onChange={(e) => setObservaciones(e.target.value)} placeholder="Ej.: inventario de fin de mes" />
+          </div>
+          <p style={{ fontSize: 12.5, color: "var(--color-text-soft)", margin: 0 }}>
+            {depositoId ? `${alcance.length} productos en la planilla.` : "Elegí un depósito para ver cuántos productos entran."} Conviene no mover mercadería de ese depósito mientras se cuenta.
+          </p>
+          {error ? <div className="form-error" style={{ marginTop: 10 }}>{error}</div> : null}
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={onClose}>Cancelar</button>
+          <button type="button" className="btn btn-primary" style={{ width: "auto" }} disabled={saving} onClick={crear}>{saving ? "Creando..." : "Crear planilla"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function InventarioDetalle({ inv, productos, role, currentUid, currentUserName, onVolver, onActualizado, showToast }) {
+  const puedeCerrar = hasActionAccess(role, "stock.cerrar_inventario");
+  const abierto = inv.estado === "borrador";
+  const [conteos, setConteos] = useState(() => {
+    const c = {};
+    (inv.items || []).forEach((it) => { c[it.productoId] = it.contado === null || it.contado === undefined ? "" : String(it.contado); });
+    return c;
+  });
+  const [busqueda, setBusqueda] = useState("");
+  const [ciego, setCiego] = useState(false);
+  const [soloDif, setSoloDif] = useState(false);
+  const [confirmando, setConfirmando] = useState(false);
+  const [error, setError] = useState("");
+  const [trabajando, setTrabajando] = useState(false);
+
+  const norm = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const stockSistema = (pid) => {
+    const p = productos.find((x) => x.id === pid);
+    return p ? ((p.stockPorDeposito || {})[inv.depositoId] || 0) : 0;
+  };
+  const costoDe = (pid) => { const p = productos.find((x) => x.id === pid); return p && typeof p.costoUltimo === "number" ? p.costoUltimo : null; };
+  const nContados = Object.values(conteos).filter((v) => v !== "").length;
+  const filaDif = (it) => {
+    if (!abierto) return it.contado === null || it.contado === undefined ? null : it.diferencia;
+    const v = conteos[it.productoId];
+    return v === "" || v === undefined ? null : Number(v) - stockSistema(it.productoId);
+  };
+  const resumen = (inv.items || []).reduce((a, it) => {
+    const d = filaDif(it);
+    if (d === null || d === 0 || isNaN(d)) return a;
+    const c = abierto ? costoDe(it.productoId) : it.costoUnitario;
+    if (d < 0) { a.falt += -d; a.vFalt += c !== null ? -d * c : 0; } else { a.sobr += d; a.vSobr += c !== null ? d * c : 0; }
+    a.nDif += 1;
+    return a;
+  }, { falt: 0, sobr: 0, vFalt: 0, vSobr: 0, nDif: 0 });
+
+  const terminos = norm(busqueda).split(/\s+/).filter(Boolean);
+  const visibles = (inv.items || []).filter((it) => {
+    if (soloDif) { const d = filaDif(it); if (d === null || d === 0) return false; }
+    if (terminos.length === 0) return true;
+    const pajar = norm(it.codigoInterno + " " + it.nombreProducto);
+    return terminos.every((t) => pajar.includes(t));
+  });
+
+  const conteoValido = () => Object.values(conteos).every((v) => v === "" || (/^\d+$/.test(v)));
+  const guardar = async () => {
+    setError("");
+    if (!conteoValido()) return setError("Los conteos deben ser números enteros iguales o mayores a 0.");
+    setTrabajando(true);
+    try {
+      await guardarConteoInventario({ inventarioId: inv.id, items: inv.items, conteos });
+      onActualizado({ ...inv, items: itemsConConteos(inv.items, conteos) });
+      showToast("Conteo guardado.");
+    } catch (err) { console.error(err); setError("No se pudo guardar el conteo."); }
+    finally { setTrabajando(false); }
+  };
+  const cerrar = async () => {
+    setError("");
+    if (!conteoValido()) return setError("Los conteos deben ser números enteros iguales o mayores a 0.");
+    setTrabajando(true);
+    try {
+      const r = await cerrarInventario({ inventarioId: inv.id, conteos, usuarioId: currentUid, usuarioNombre: currentUserName });
+      onActualizado({ ...r, cerradoLocal: new Date() });
+      setConfirmando(false);
+      showToast("Inventario cerrado. El stock fue ajustado.");
+    } catch (err) { console.error(err); setError(err.message || "No se pudo cerrar el inventario."); }
+    finally { setTrabajando(false); }
+  };
+  const descartar = async () => {
+    if (!window.confirm("¿Descartar esta planilla? Se pierde el conteo cargado.")) return;
+    setTrabajando(true);
+    try { await db.collection("inventarios").doc(inv.id).delete(); showToast("Planilla descartada."); onVolver(); }
+    catch (err) { console.error(err); setError("No se pudo descartar."); setTrabajando(false); }
+  };
+  const pdf = async (modo) => {
+    try { await generarInventarioPDF({ inv: { ...inv, items: abierto ? itemsConConteos(inv.items, conteos) : inv.items }, modo }); }
+    catch (err) { console.error(err); setError("No se pudo generar el PDF."); }
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>{inv.codigoInventario} · {inv.depositoNombre}</h1>
+          <p>{abierto ? "Cargá el conteo físico de cada producto. Lo que dejes vacío no se cuenta y no se modifica." : `Inventario cerrado por ${inv.cerradoPorNombre || "—"}. El stock ya fue ajustado.`}</p>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn btn-secondary" style={{ width: "auto" }} onClick={onVolver}>← Volver</button>
+          {abierto ? <button className="btn btn-secondary" style={{ width: "auto" }} onClick={() => pdf("planilla")}>Planilla de conteo (PDF)</button> : <button className="btn btn-primary" style={{ width: "auto" }} onClick={() => pdf("acta")}>Acta A4 (PDF)</button>}
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="card-body" style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <div className="field" style={{ marginBottom: 0, flex: "2 1 220px" }}>
+            <label>Buscar producto</label>
+            <input type="search" value={busqueda} onChange={(e) => setBusqueda(e.target.value)} placeholder="Código o nombre..." />
+          </div>
+          {abierto ? (
+            <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+              <input type="checkbox" checked={ciego} onChange={(e) => setCiego(e.target.checked)} /> Conteo a ciegas (ocultar stock del sistema)
+            </label>
+          ) : null}
+          <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+            <input type="checkbox" checked={soloDif} onChange={(e) => setSoloDif(e.target.checked)} /> Solo con diferencia
+          </label>
+        </div>
+        <div className="card-body" style={{ paddingTop: 0, fontSize: 12.5, color: "var(--color-text-soft)" }}>
+          {abierto ? `${nContados} de ${(inv.items || []).length} productos contados` : `${inv.totalContados} productos contados`} · {resumen.nDif} con diferencia · faltan {nfRep(resumen.falt)} u. ({formatoGs(resumen.vFalt)}) · sobran {nfRep(resumen.sobr)} u. ({formatoGs(resumen.vSobr)})
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr><th>Código</th><th>Producto</th>{abierto && ciego ? null : <th>Sistema</th>}<th>Contado</th>{abierto && ciego ? null : <th>Diferencia</th>}</tr>
+            </thead>
+            <tbody>
+              {visibles.length === 0 ? <tr><td colSpan={5} style={{ color: "var(--color-text-soft)" }}>Ningún producto coincide.</td></tr> : visibles.map((it) => {
+                const d = filaDif(it);
+                const sistema = abierto ? stockSistema(it.productoId) : it.sistema;
+                return (
+                  <tr key={it.productoId}>
+                    <td>{it.codigoInterno}</td>
+                    <td style={{ whiteSpace: "normal", minWidth: 180 }}>{it.nombreProducto}</td>
+                    {abierto && ciego ? null : <td>{it.contado === null && !abierto ? "—" : sistema}</td>}
+                    <td>
+                      {abierto ? (
+                        <input type="number" min="0" step="1" style={{ width: 90 }} value={conteos[it.productoId] === undefined ? "" : conteos[it.productoId]}
+                          onChange={(e) => setConteos((c) => ({ ...c, [it.productoId]: e.target.value }))} />
+                      ) : (it.contado === null || it.contado === undefined ? "—" : it.contado)}
+                    </td>
+                    {abierto && ciego ? null : (
+                      <td style={{ fontWeight: d ? 600 : 400, color: d < 0 ? "var(--color-danger)" : d > 0 ? "#2f7a3b" : undefined }}>
+                        {d === null || isNaN(d) ? "—" : (d > 0 ? "+" : "") + d}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {error ? <div className="form-error" style={{ marginTop: 12 }}>{error}</div> : null}
+
+      {abierto ? (
+        <div style={{ marginTop: 14 }}>
+          {confirmando ? (
+            <div className="card"><div className="card-body">
+              <p style={{ margin: "0 0 10px", fontSize: 13.5, lineHeight: 1.6 }}>
+                <strong>Vas a cerrar el inventario.</strong> Se ajusta el stock de {inv.depositoNombre} de los {nContados} productos contados, contra el stock vigente en este momento. Esta acción no se puede deshacer; una corrección posterior se hace con otro inventario.
+              </p>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button className="btn btn-primary" style={{ width: "auto" }} disabled={trabajando} onClick={cerrar}>{trabajando ? "Ajustando..." : "Confirmar y ajustar stock"}</button>
+                <button className="btn btn-secondary" style={{ width: "auto" }} disabled={trabajando} onClick={() => setConfirmando(false)}>Volver al conteo</button>
+              </div>
+            </div></div>
+          ) : (
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button className="btn btn-secondary" style={{ width: "auto" }} disabled={trabajando} onClick={guardar}>{trabajando ? "Guardando..." : "Guardar conteo"}</button>
+              {puedeCerrar ? (
+                <button className="btn btn-primary" style={{ width: "auto" }} disabled={trabajando || nContados === 0} onClick={() => setConfirmando(true)}>Aprobar y ajustar stock</button>
+              ) : <span style={{ fontSize: 12.5, color: "var(--color-text-soft)", alignSelf: "center" }}>El cierre y el ajuste del stock lo aprueba administración o gerencia.</span>}
+              <button className="btn btn-secondary" style={{ width: "auto" }} disabled={trabajando} onClick={descartar}>Descartar planilla</button>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TomaInventarioPage({ currentUid, currentUserName, role }) {
+  const depositos = useColeccionSimple("depositos");
+  const marcas = useColeccionSimple("marcas");
+  const categorias = useColeccionSimple("categorias");
+  const productos = useColeccionSimple("productos");
+  const [lista, setLista] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [creando, setCreando] = useState(false);
+  const [abierto, setAbierto] = useState(null);
+  const [toast, setToast] = useState("");
+
+  useEffect(() => {
+    const unsub = db.collection("inventarios").orderBy("fecha", "desc").limit(200).onSnapshot(
+      (snap) => { setLista(snap.docs.map((d) => ({ id: d.id, ...d.data() }))); setLoading(false); },
+      (err) => { console.error(err); setLoading(false); }
+    );
+    return () => unsub();
+  }, []);
+
+  const showToast = (m) => { setToast(m); setTimeout(() => setToast(""), 3500); };
+
+  if (!hasActionAccess(role, "stock.ajustar")) {
+    return <div className="card"><div className="card-body">Tu rol no tiene acceso a la toma de inventario.</div></div>;
+  }
+
+  if (abierto) {
+    return (
+      <div>
+        <InventarioDetalle key={abierto.id + abierto.estado} inv={abierto} productos={productos} role={role} currentUid={currentUid} currentUserName={currentUserName}
+          onVolver={() => setAbierto(null)} onActualizado={(i) => setAbierto(i)} showToast={showToast} />
+        {toast ? <div className="toast">{toast}</div> : null}
+      </div>
+    );
+  }
+
+  const handleCrear = async (datos) => {
+    const inv = await crearInventario({ ...datos, usuarioId: currentUid, usuarioNombre: currentUserName });
+    setCreando(false);
+    setAbierto({ ...inv, fechaLocal: new Date() });
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Toma de inventario</h1>
+          <p>Conteo físico por depósito. Se carga el conteo, administración o gerencia lo aprueba y el sistema ajusta el stock y emite un acta A4 para el legajo.</p>
+        </div>
+        <button className="btn btn-primary" style={{ width: "auto" }} onClick={() => setCreando(true)}>+ Nueva toma de inventario</button>
+      </div>
+      <div className="card">
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead><tr><th>Inventario</th><th>Fecha</th><th>Depósito</th><th>Alcance</th><th>Estado</th><th>Con diferencia</th><th>Faltante / sobrante (al costo)</th><th></th></tr></thead>
+            <tbody>
+              {loading ? <tr><td colSpan={8}>Cargando...</td></tr>
+                : lista.length === 0 ? <tr><td colSpan={8} style={{ color: "var(--color-text-soft)" }}>Todavía no hay tomas de inventario.</td></tr>
+                : lista.map((i) => (
+                  <tr key={i.id}>
+                    <td>{i.codigoInventario}</td>
+                    <td>{i.fecha && i.fecha.toDate ? i.fecha.toDate().toLocaleDateString("es-PY") : "—"}</td>
+                    <td>{i.depositoNombre || "—"}</td>
+                    <td style={{ whiteSpace: "normal", minWidth: 150 }}>{[i.marcaNombre, i.categoriaNombre].filter(Boolean).join(" · ") || "Todo el depósito"}</td>
+                    <td><span className={"status-pill " + (i.estado === "cerrado" ? "active" : "inactive")}>{i.estado === "cerrado" ? "Cerrado" : "En conteo"}</span></td>
+                    <td>{i.estado === "cerrado" ? i.totalConDiferencia : "—"}</td>
+                    <td>{i.estado === "cerrado" ? `-${formatoGs(i.valorFaltante)} / +${formatoGs(i.valorSobrante)}` : "—"}</td>
+                    <td><button className="icon-btn" onClick={() => setAbierto(i)}>{i.estado === "cerrado" ? "Ver" : "Continuar"}</button></td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {creando ? <InventarioNuevoModal depositos={depositos} marcas={marcas} categorias={categorias} productos={productos} usuarioNombre={currentUserName} onClose={() => setCreando(false)} onCrear={handleCrear} /> : null}
+      {toast ? <div className="toast">{toast}</div> : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Stock · Movimientos de stock (auditoría, solo lectura)               */
 /* Muestra el historial completo de movimientos generados por otras     */
 /* operaciones (por ahora, Traslado de mercadería; más adelante también */
@@ -7855,6 +8484,7 @@ const TIPOS_MOVIMIENTO = {
 
 /** Documento que originó un movimiento de stock (venta, recepción, traslado, salida o devolución). */
 function origenDeMovimiento(m) {
+  if (m.inventarioId) return { col: "inventarios", id: m.inventarioId, tipo: "inventario", etq: "Toma de inventario" };
   if (m.devolucionId) return { col: "devoluciones", id: m.devolucionId, tipo: "devolucion", etq: "Nota de crédito" };
   if (m.ventaId) return { col: "ventas", id: m.ventaId, tipo: "venta", etq: "Venta" };
   if (m.salidaId) return { col: "salidasProductos", id: m.salidaId, tipo: "salida", etq: "Salida de mercadería" };
@@ -7887,7 +8517,7 @@ function MovimientoDocumentoModal({ movimiento, origen, nombreDeposito, onClose 
   }, [origen.col, origen.id]);
 
   const t = origen.tipo;
-  const codigo = docu ? (docu.codigoVenta || docu.codigoDevolucion || docu.codigoSalida || docu.codigoRecepcion || docu.codigoRemision || "") : "";
+  const codigo = docu ? (docu.codigoVenta || docu.codigoDevolucion || docu.codigoSalida || docu.codigoInventario || docu.codigoRecepcion || docu.codigoRemision || "") : "";
   const fechaTxt = docu && docu.fecha && docu.fecha.toDate ? docu.fecha.toDate().toLocaleString("es-PY") : "—";
   const gs = (v) => (v !== null && v !== undefined ? formatoGs(v) : "—");
 
@@ -7896,6 +8526,7 @@ function MovimientoDocumentoModal({ movimiento, origen, nombreDeposito, onClose 
       if (t === "venta") await generarComprobanteA4PDF({ venta: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
       else if (t === "devolucion") await generarNotaCreditoPDF({ dev: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
       else if (t === "salida") await generarSalidaProductosPDF({ salida: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
+      else if (t === "inventario") await generarInventarioPDF({ inv: docu, modo: "acta" });
     } catch (err) { console.error(err); setError("No se pudo generar el PDF."); }
   };
 
@@ -7925,13 +8556,18 @@ function MovimientoDocumentoModal({ movimiento, origen, nombreDeposito, onClose 
       columnas = ["Producto", "Cant.", "Costo unit.", "Subtotal"];
       filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.costoUnitario), gs(it.subtotal)]);
       totalTxt = `Total: ${gs(docu.total)}`;
+    } else if (t === "inventario") {
+      datos = [["Depósito", docu.depositoNombre], ["Estado", docu.estado === "cerrado" ? "Cerrado" : "En conteo"], ["Aprobado por", docu.cerradoPorNombre], ["Observaciones", docu.observaciones]];
+      columnas = ["Producto", "Sistema", "Contado", "Diferencia"];
+      filas = items.filter((it) => it.diferencia).map((it) => [it.nombreProducto, it.sistema, it.contado, (it.diferencia > 0 ? "+" : "") + it.diferencia]);
+      totalTxt = docu.estado === "cerrado" ? `${docu.totalContados} productos contados · ${docu.totalConDiferencia} con diferencia (se listan solo estos)` : "";
     } else if (t === "remision") {
       datos = [["Origen", nombreDeposito(docu.depositoOrigenId)], ["Destino", nombreDeposito(docu.depositoDestinoId)], ["Observaciones", docu.observaciones], ["Registrado por", docu.usuarioNombre]];
       columnas = ["Producto", "Cant."];
       filas = items.map((it) => [it.nombreProducto, it.cantidad]);
     }
   }
-  const imprimible = t === "venta" || t === "devolucion" || t === "salida";
+  const imprimible = t === "venta" || t === "devolucion" || t === "salida" || (t === "inventario" && docu && docu.estado === "cerrado");
 
   return (
     <div className="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -8451,6 +9087,7 @@ const ROLES_INFO = {
 const ETIQUETAS_ACCIONES = {
   "stock.ajustar": "Ajustar stock",
   "stock.aprobar_perdida": "Aprobar pérdidas de stock",
+  "stock.cerrar_inventario": "Aprobar y cerrar tomas de inventario (ajusta el stock)",
   "stock.anular_salida": "Anular salidas de mercadería (obsequios y probadores)",
   "compras.aprobar_oc": "Aprobar órdenes de compra",
   "pos.descuento": "Aplicar descuentos en el punto de venta",
@@ -8920,6 +9557,9 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
     return <TrasladoMercaderiaPage currentUid={currentUid} currentUserName={currentUserName} />;
   }
 
+  if (moduleKey === "stock" && pageKey === "inventario") {
+    return <TomaInventarioPage currentUid={currentUid} currentUserName={currentUserName} role={role} />;
+  }
   if (moduleKey === "stock" && pageKey === "movimientos") {
     return <MovimientoStockPage />;
   }

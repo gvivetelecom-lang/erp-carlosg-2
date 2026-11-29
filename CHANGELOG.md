@@ -3,6 +3,30 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.26.0] — Toma de inventario físico
+
+### Agregado
+- Stock → Toma de inventario: se crea una planilla por depósito (con
+  filtro opcional por marca y categoría, INV-000001...), se imprime la
+  planilla de conteo en A4 y se carga el conteo físico (con opción de
+  conteo a ciegas). El conteo se puede guardar y continuar después.
+- Al aprobarlo, el sistema compara contra el stock vigente del depósito,
+  ajusta las diferencias y registra un movimiento de tipo Ajuste por
+  producto (faltante o sobrante). Los productos sin conteo no se tocan.
+- Acta de inventario en A4 para el legajo, con diferencias valorizadas
+  al costo y espacio para firmas.
+- Movimientos de stock: el botón "Ver" también abre la toma de inventario.
+- Permiso nuevo `stock.cerrar_inventario` (administrador y gerencia). El
+  rol Depósito puede contar y guardar, pero no aprobar el ajuste.
+- Reglas de Firestore: colección `inventarios` (**hay que volver a
+  publicar firestore.rules**).
+
+### Limitaciones conocidas
+- Un inventario cerrado no se puede anular; una corrección se hace con
+  otra toma de inventario.
+- Un cierre admite hasta 220 ajustes: si hay más, se divide por marca o
+  categoría.
+
 ## [0.25.3] — Corrección: el costo de compra ya incluye IVA
 
 ### Corregido
