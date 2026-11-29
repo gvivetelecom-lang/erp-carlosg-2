@@ -140,7 +140,7 @@ const MENU = [
       { key: "usuarios", label: "Usuarios" },
       { key: "configuracion", label: "Empresa y sucursales" },
       { key: "precios", label: "Política de precios" },
-      { key: "roles", label: "Roles", soon: true },
+      { key: "roles", label: "Roles y permisos" },
     ],
   },
 ];
@@ -7596,6 +7596,155 @@ async function crearUsuarioConAuth({ email, password, nombre, rol }) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Seguridad · Roles y permisos (v0.24.0)                               */
+/* Pantalla de consulta: muestra qué módulos ve cada rol y qué acciones */
+/* sensibles puede hacer, leyendo la misma matriz que usa el menú.      */
+/* ------------------------------------------------------------------ */
+
+const ROLES_INFO = {
+  admin: { label: "Administrador", desc: "Acceso total, incluida la gestión de usuarios y la configuración del sistema." },
+  gerencia: { label: "Gerencia", desc: "Opera todo el negocio, anula operaciones y ve los informes. No gestiona usuarios ni configuración." },
+  compras: { label: "Compras", desc: "Proveedores, órdenes de compra, recepción de mercadería y maestro de productos." },
+  cajero: { label: "Cajero", desc: "Punto de venta, ventas y clientes. Puede aplicar descuentos." },
+  vendedor: { label: "Vendedor", desc: "Punto de venta y clientes; consulta el stock." },
+  deposito: { label: "Depósito", desc: "Stock, traslados, recepción de mercadería y ajustes de inventario." },
+  finanzas: { label: "Finanzas", desc: "Cuentas a cobrar, pagos a proveedores, bancos y conciliación." },
+};
+
+const ETIQUETAS_ACCIONES = {
+  "stock.ajustar": "Ajustar stock",
+  "stock.aprobar_perdida": "Aprobar pérdidas de stock",
+  "stock.anular_salida": "Anular salidas de mercadería (obsequios y probadores)",
+  "compras.aprobar_oc": "Aprobar órdenes de compra",
+  "pos.descuento": "Aplicar descuentos en el punto de venta",
+  "pos.anular_venta": "Anular ventas",
+  "finanzas.conciliar": "Conciliar movimientos bancarios",
+  "finanzas.anular_cobro": "Anular cobros a clientes",
+  "finanzas.anular_pago": "Anular pagos a proveedores",
+  "facturacion.vendedores": "Ver vendedores y comisiones",
+  "seguridad.gestionar_usuarios": "Gestionar usuarios",
+};
+
+function RolesPermisosPage({ currentRole, empresaNombre, logoDataUrl }) {
+  const [usuarios, setUsuarios] = useState([]);
+  useEffect(() => {
+    const unsub = db.collection("usuarios").onSnapshot(
+      (snap) => setUsuarios(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      (err) => console.error(err)
+    );
+    return () => unsub();
+  }, []);
+
+  const roles = Object.values(ROLES);
+  const modulos = MENU.map((m) => ({ key: m.key, label: m.label })).filter((m) => MODULE_ACCESS[m.key] !== undefined);
+  const acciones = Object.keys(ACTION_ACCESS);
+  const tiene = (permitidos, rol) => permitidos === "*" || (permitidos || []).includes(rol);
+  const activosDe = (rol) => usuarios.filter((u) => u.rol === rol && u.activo !== false);
+  const sinRol = usuarios.filter((u) => u.activo !== false && !roles.includes(u.rol));
+
+  const columnas = [{ key: "permiso", label: "Permiso", tipo: "txt" }, ...roles.map((r) => ({ key: r, label: (ROLES_INFO[r] || { label: r }).label, tipo: "txt" }))];
+  const filasModulos = modulos.map((m) => {
+    const f = { permiso: m.label };
+    roles.forEach((r) => { f[r] = tiene(MODULE_ACCESS[m.key], r) ? "Sí" : ""; });
+    return f;
+  });
+  const filasAcciones = acciones.map((a) => {
+    const f = { permiso: ETIQUETAS_ACCIONES[a] || a };
+    roles.forEach((r) => { f[r] = tiene(ACTION_ACCESS[a], r) ? "Sí" : ""; });
+    return f;
+  });
+  const exportar = (formato) => {
+    const filas = [
+      { permiso: "MÓDULOS (acceso al menú)" }, ...filasModulos,
+      { permiso: "ACCIONES (botones y operaciones sensibles)" }, ...filasAcciones,
+    ];
+    const args = { nombreArchivo: `roles-y-permisos_${isoLocal(new Date())}`, columnas, filas };
+    if (formato === "excel") exportarReporteExcel({ ...args, hoja: "Permisos" });
+    else exportarReportePDF({ ...args, titulo: "Roles y permisos", subtitulo: "Matriz vigente del sistema", empresaNombre, logoDataUrl, horizontal: true });
+  };
+
+  const celda = (ok) => (
+    <td style={{ textAlign: "center", color: ok ? "var(--color-success, #2e7d32)" : "var(--color-text-faint)", fontWeight: ok ? 700 : 400 }}>{ok ? "✓" : "—"}</td>
+  );
+  const cabecera = (
+    <tr>
+      <th>Permiso</th>
+      {roles.map((r) => (
+        <th key={r} style={{ textAlign: "center" }}>
+          {(ROLES_INFO[r] || { label: r }).label}{r === currentRole ? <div style={{ fontSize: 10, color: "var(--color-accent)" }}>tu rol</div> : null}
+        </th>
+      ))}
+    </tr>
+  );
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Roles y permisos</h1>
+          <p>Qué módulos ve cada rol y qué operaciones sensibles puede hacer. Es una pantalla de consulta: los permisos se definen en el sistema y se validan en las reglas de la base de datos. El rol de cada persona se asigna en Seguridad → Usuarios.</p>
+        </div>
+        <ReporteAcciones onExcel={() => exportar("excel")} onPdf={() => exportar("pdf")} />
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>Roles</h3></div>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead><tr><th>Rol</th><th>Qué hace</th><th>Usuarios activos</th></tr></thead>
+            <tbody>
+              {roles.map((r) => (
+                <tr key={r}>
+                  <td><strong>{(ROLES_INFO[r] || { label: r }).label}</strong><div style={{ fontSize: 11.5, color: "var(--color-text-soft)" }}>{r}</div></td>
+                  <td style={{ maxWidth: 420 }}>{(ROLES_INFO[r] || { desc: "" }).desc}</td>
+                  <td>{activosDe(r).length === 0 ? <span style={{ color: "var(--color-text-soft)" }}>Ninguno</span> : activosDe(r).map((u) => u.nombre || u.email).join(", ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {sinRol.length > 0 ? (
+          <div className="card-body" style={{ fontSize: 12.5, color: "var(--color-danger)" }}>
+            Usuarios activos sin un rol válido (no ven ningún módulo): {sinRol.map((u) => u.nombre || u.email).join(", ")}.
+          </div>
+        ) : null}
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>Acceso a módulos</h3></div>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>{cabecera}</thead>
+            <tbody>
+              {modulos.map((m) => (
+                <tr key={m.key}><td>{m.label}</td>{roles.map((r) => <React.Fragment key={r}>{celda(tiene(MODULE_ACCESS[m.key], r))}</React.Fragment>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>Acciones sensibles</h3></div>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>{cabecera}</thead>
+            <tbody>
+              {acciones.map((a) => (
+                <tr key={a}><td>{ETIQUETAS_ACCIONES[a] || a}</td>{roles.map((r) => <React.Fragment key={r}>{celda(tiene(ACTION_ACCESS[a], r))}</React.Fragment>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="card-body" style={{ fontSize: 12, color: "var(--color-text-soft)" }}>
+          El resto de las operaciones (crear productos, registrar compras, cobrar, etc.) dependen del acceso al módulo y de las reglas de la base de datos de cada colección.
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function UsuariosPage({ currentUid }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -7983,6 +8132,10 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
 
   if (moduleKey === "stock" && pageKey === "productos") {
     return <ProductosPage empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} />;
+  }
+
+  if (moduleKey === "seguridad" && pageKey === "roles") {
+    return <RolesPermisosPage currentRole={role} empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} />;
   }
 
   if (moduleKey === "seguridad" && pageKey === "usuarios") {

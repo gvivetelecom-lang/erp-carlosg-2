@@ -3,6 +3,22 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.24.0] — Roles y permisos
+
+### Agregado
+- Seguridad → Roles y permisos (solo administrador): pantalla de consulta
+  con los 7 roles, qué hace cada uno y qué usuarios activos tiene; matriz
+  de acceso a módulos y matriz de acciones sensibles (anular ventas,
+  cobros y pagos, conciliar, aprobar, descuentos, etc.). Marca el rol de
+  quien mira y avisa si hay usuarios activos sin un rol válido.
+- Exportación de la matriz a Excel y PDF.
+- Lee la misma matriz que usa el menú (permissions.js), así que siempre
+  refleja lo vigente. No cambia ningún permiso ni firestore.rules.
+
+### Nota
+- Los permisos siguen definidos en el código y validados por las reglas
+  de Firestore; la pantalla no los edita.
+
 ## [0.23.0] — Vendedores y comisiones
 
 ### Agregado
