@@ -7852,11 +7852,129 @@ const TIPOS_MOVIMIENTO = {
   ajuste: "Ajuste",
 };
 
+/** Documento que originó un movimiento de stock (venta, recepción, traslado, salida o devolución). */
+function origenDeMovimiento(m) {
+  if (m.devolucionId) return { col: "devoluciones", id: m.devolucionId, tipo: "devolucion", etq: "Nota de crédito" };
+  if (m.ventaId) return { col: "ventas", id: m.ventaId, tipo: "venta", etq: "Venta" };
+  if (m.salidaId) return { col: "salidasProductos", id: m.salidaId, tipo: "salida", etq: "Salida de mercadería" };
+  if (m.recepcionId) return { col: "recepciones", id: m.recepcionId, tipo: "recepcion", etq: "Recepción" };
+  if (m.remisionId) return { col: "remisiones", id: m.remisionId, tipo: "remision", etq: "Traslado" };
+  return null;
+}
+
+function MovimientoDocumentoModal({ movimiento, origen, nombreDeposito, onClose }) {
+  const [docu, setDocu] = useState(null);
+  const [error, setError] = useState("");
+  const [cargando, setCargando] = useState(true);
+
+  useEffect(() => {
+    let vivo = true;
+    db.collection(origen.col).doc(origen.id).get()
+      .then((d) => {
+        if (!vivo) return;
+        if (!d.exists) setError("El documento ya no existe.");
+        else setDocu({ id: d.id, ...d.data() });
+        setCargando(false);
+      })
+      .catch((err) => {
+        console.error(err);
+        if (!vivo) return;
+        setError(err && err.code === "permission-denied" ? "Tu rol no tiene permiso para ver este documento." : "No se pudo cargar el documento.");
+        setCargando(false);
+      });
+    return () => { vivo = false; };
+  }, [origen.col, origen.id]);
+
+  const t = origen.tipo;
+  const codigo = docu ? (docu.codigoVenta || docu.codigoDevolucion || docu.codigoSalida || docu.codigoRecepcion || docu.codigoRemision || "") : "";
+  const fechaTxt = docu && docu.fecha && docu.fecha.toDate ? docu.fecha.toDate().toLocaleString("es-PY") : "—";
+  const gs = (v) => (v !== null && v !== undefined ? formatoGs(v) : "—");
+
+  const imprimir = async () => {
+    try {
+      if (t === "venta") await generarComprobanteA4PDF({ venta: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
+      else if (t === "devolucion") await generarNotaCreditoPDF({ dev: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
+      else if (t === "salida") await generarSalidaProductosPDF({ salida: docu, nombreDeposito: nombreDeposito(docu.depositoId) });
+    } catch (err) { console.error(err); setError("No se pudo generar el PDF."); }
+  };
+
+  let datos = [];
+  let columnas = [];
+  let filas = [];
+  let totalTxt = "";
+  if (docu) {
+    const items = docu.items || [];
+    if (t === "venta") {
+      datos = [["Cliente", docu.clienteNombre || "Cliente ocasional"], ["Depósito", nombreDeposito(docu.depositoId)], ["Condición", docu.condicion === "credito" ? "Crédito" : "Contado"], ["Estado", docu.estado === "anulada" ? "Anulada" : "Emitida"], ["Vendedor", docu.vendedorNombre], ["Registrado por", docu.usuarioNombre]];
+      columnas = ["Producto", "Cant.", "Precio", "Subtotal"];
+      filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.precioUnitario), gs(it.subtotal)]);
+      totalTxt = `Total: ${gs(docu.total)}${docu.descuento > 0 ? ` (descuento ${gs(docu.descuento)})` : ""}`;
+    } else if (t === "devolucion") {
+      datos = [["Venta de origen", docu.codigoVenta], ["Cliente", docu.clienteNombre], ["Motivo", docu.motivo], ["Reingresó a", nombreDeposito(docu.depositoId)], ["Registrado por", docu.usuarioNombre]];
+      columnas = ["Producto", "Cant.", "Precio", "Subtotal"];
+      filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.precioUnitario), gs(it.subtotal)]);
+      totalTxt = `Total acreditado: ${gs(docu.total)}`;
+    } else if (t === "salida") {
+      datos = [["Tipo", TIPOS_SALIDA[docu.tipo] || docu.tipo], ["Depósito", nombreDeposito(docu.depositoId)], ["Destinatario", docu.destinatario], ["Motivo", docu.motivo], ["Autorizado por", docu.autorizadoPor], ["Estado", docu.estado === "anulada" ? "Anulada" : "Vigente"], ["Registrado por", docu.usuarioNombre]];
+      columnas = ["Producto", "Cant.", "Costo unit.", "Costo total"];
+      filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.costoUnitario), gs(it.subtotalCosto)]);
+      totalTxt = `Total: ${docu.totalUnidades} unidades · ${gs(docu.totalCosto)} al costo`;
+    } else if (t === "recepcion") {
+      datos = [["Proveedor", docu.proveedorNombre], ["Factura / documento", docu.numeroDocumento], ["Depósito", nombreDeposito(docu.depositoId)], ["Condición", docu.condicion === "credito" ? "Crédito" : "Contado"], ["Orden de compra", docu.codigoOrdenCompra], ["Observaciones", docu.observaciones], ["Registrado por", docu.usuarioNombre]];
+      columnas = ["Producto", "Cant.", "Costo unit.", "Subtotal"];
+      filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.costoUnitario), gs(it.subtotal)]);
+      totalTxt = `Total: ${gs(docu.total)}`;
+    } else if (t === "remision") {
+      datos = [["Origen", nombreDeposito(docu.depositoOrigenId)], ["Destino", nombreDeposito(docu.depositoDestinoId)], ["Observaciones", docu.observaciones], ["Registrado por", docu.usuarioNombre]];
+      columnas = ["Producto", "Cant."];
+      filas = items.map((it) => [it.nombreProducto, it.cantidad]);
+    }
+  }
+  const imprimible = t === "venta" || t === "devolucion" || t === "salida";
+
+  return (
+    <div className="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal">
+        <div className="modal-header">
+          <h3>{origen.etq}{codigo ? ` ${codigo}` : ""}</h3>
+          <button type="button" className="modal-close" onClick={onClose}>×</button>
+        </div>
+        <div className="modal-body">
+          {cargando ? <p>Cargando...</p> : error && !docu ? <div className="form-error">{error}</div> : docu ? (
+            <div>
+              <p style={{ fontSize: 13, margin: "0 0 10px", lineHeight: 1.6 }}>
+                <strong>Fecha:</strong> {fechaTxt}<br />
+                {datos.filter(([, v]) => v).map(([k, v]) => <React.Fragment key={k}><strong>{k}:</strong> {v}<br /></React.Fragment>)}
+              </p>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead><tr>{columnas.map((c) => <th key={c}>{c}</th>)}</tr></thead>
+                  <tbody>
+                    {filas.map((f, i) => <tr key={i}>{f.map((c, j) => <td key={j} style={j === 0 ? { whiteSpace: "normal" } : undefined}>{c}</td>)}</tr>)}
+                  </tbody>
+                </table>
+              </div>
+              {totalTxt ? <p style={{ fontWeight: 600 }}>{totalTxt}</p> : null}
+              <p style={{ fontSize: 12, color: "var(--color-text-soft)", margin: 0 }}>Movimiento {movimiento.codigoMovimiento}: {TIPOS_MOVIMIENTO[movimiento.tipo] || movimiento.tipo} de {movimiento.cantidad} unidad(es).</p>
+              {error ? <div className="form-error" style={{ marginTop: 8 }}>{error}</div> : null}
+            </div>
+          ) : null}
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={onClose}>Cerrar</button>
+          {docu && imprimible ? <button type="button" className="btn btn-primary" style={{ width: "auto" }} onClick={imprimir}>Imprimir A4 (PDF)</button> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MovimientoStockPage() {
   const [movimientos, setMovimientos] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filtroTipo, setFiltroTipo] = useState("");
   const [filtroProductoId, setFiltroProductoId] = useState("");
+  const [verMov, setVerMov] = useState(null);
 
   const productos = useColeccionSimple("productos");
   const depositos = useColeccionSimple("depositos");
@@ -7929,13 +8047,14 @@ function MovimientoStockPage() {
                 <th>Cantidad</th>
                 <th>Usuario</th>
                 <th>Observación</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={9}>Cargando...</td></tr>
+                <tr><td colSpan={10}>Cargando...</td></tr>
               ) : movimientosFiltrados.length === 0 ? (
-                <tr><td colSpan={9} style={{ color: "var(--color-text-soft)" }}>
+                <tr><td colSpan={10} style={{ color: "var(--color-text-soft)" }}>
                   No hay movimientos {filtroTipo || filtroProductoId ? "con ese filtro" : "registrados todavía"}.
                 </td></tr>
               ) : movimientosFiltrados.map((m) => (
@@ -7949,12 +8068,14 @@ function MovimientoStockPage() {
                   <td>{m.cantidad}</td>
                   <td>{m.usuarioNombre || "—"}</td>
                   <td>{m.motivo || "—"}</td>
+                  <td>{origenDeMovimiento(m) ? <button type="button" className="icon-btn" onClick={() => setVerMov(m)}>Ver</button> : null}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </div>
+      {verMov ? <MovimientoDocumentoModal movimiento={verMov} origen={origenDeMovimiento(verMov)} nombreDeposito={nombreDeposito} onClose={() => setVerMov(null)} /> : null}
     </div>
   );
 }

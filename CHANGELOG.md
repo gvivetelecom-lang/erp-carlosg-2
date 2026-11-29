@@ -3,6 +3,14 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.25.2] — Ver el documento desde Movimientos de stock
+
+### Agregado
+- Stock → Movimientos de stock: botón "Ver" en cada movimiento que abre
+  el documento que lo generó (venta, recepción de mercadería, traslado,
+  salida de mercadería o nota de crédito) con sus productos y totales.
+  Venta, salida y nota de crédito se pueden imprimir en A4 desde ahí.
+
 ## [0.25.1] — Corrección al editar precios de un producto
 
 ### Corregido
