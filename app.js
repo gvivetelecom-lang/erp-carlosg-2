@@ -1631,7 +1631,7 @@ function ProductoFormModal({ initial, params, marcas, lineas, categorias, onClos
                     <div style={{ fontSize: 12, margin: "6px 0 0", padding: "6px 10px", background: "#fff4d6", border: "1px solid #e8d08a", borderRadius: "var(--radius)" }}>
                       Precio ajustado a mano: el margen de {TIPOS_CLIENTE[k]} pasa de {params.margenes[k]} % a {efec != null ? fmtPct(efec) : "—"}.
                       Los gastos fijos ({params.gastosFijosPct} %) no se modifican.{" "}
-                      <button type="button" className="icon-btn" onClick={() => volverAuto(k)}>Volver al automático ({formatearGs(auto[k])})</button>
+                      <button type="button" className="icon-btn" onClick={() => volverAuto(k)}>Volver al automático ({formatoGs(auto[k])})</button>
                     </div>
                   ) : auto ? (
                     <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>Automático · margen {params.margenes[k]} %</p>

@@ -3,6 +3,13 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.25.1] — Corrección al editar precios de un producto
+
+### Corregido
+- Productos: al modificar a mano un precio (cliente final, minorista o
+  mayorista) la pantalla quedaba en blanco por un error en el aviso
+  "Volver al automático". Ya se puede editar el precio con normalidad.
+
 ## [0.25.0] — Devoluciones y notas de crédito internas
 
 ### Agregado
