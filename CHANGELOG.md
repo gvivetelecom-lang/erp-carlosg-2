@@ -3,6 +3,22 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.25.3] — Corrección: el costo de compra ya incluye IVA
+
+### Corregido
+- Precios automáticos: el costo cargado en las compras ya incluye el
+  IVA, así que el precio ahora es costo × (1 + gastos fijos) × (1 + margen),
+  sin sumar el IVA otra vez (antes los precios salían un 10 % más altos).
+- El margen que se muestra al ajustar un precio a mano se calcula con la
+  misma base.
+- Textos: el costo se rotula "con IVA" (formulario de producto, política
+  de precios y exportación de Productos).
+
+### Importante
+- Después de actualizar, entrar a Configuración → Política de precios y
+  usar "Guardar y recalcular todos los precios" para corregir los precios ya calculados.
+  Los precios ajustados a mano no se tocan.
+
 ## [0.25.2] — Ver el documento desde Movimientos de stock
 
 ### Agregado

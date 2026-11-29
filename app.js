@@ -774,8 +774,9 @@ function MaestroFormModal({ fields, initial, onClose, onSave }) {
 
 /* ------------------------------------------------------------------ */
 /* Política de precios (v0.22.0)                                        */
-/* precio = costo × (1 + gastos fijos) × (1 + margen del tipo de        */
-/* cliente) × (1 + IVA). Se puede ajustar a mano cada precio; eso solo  */
+/* precio = costo (IVA incluido) × (1 + gastos fijos) × (1 + margen del  */
+/* tipo de cliente). El costo de compra ya incluye el IVA, por lo que   */
+/* el precio de venta también lo incluye. Se puede ajustar a mano cada precio; eso solo  */
 /* cambia el margen efectivo de ese tipo de cliente, nunca los gastos   */
 /* fijos.                                                               */
 /* ------------------------------------------------------------------ */
@@ -820,22 +821,22 @@ function useParametrosPrecios() {
   return { params, cargado };
 }
 
-/** Precios automáticos (con IVA, redondeados a Gs. enteros) a partir del costo sin IVA. */
+/** Precios automáticos (con IVA, redondeados a Gs. enteros) a partir del costo de compra, que ya incluye el IVA. */
 function calcularPreciosAuto(costo, tasaIva, params) {
   const c = Number(costo);
   if (!(c > 0)) return null;
   const base = c * (1 + params.gastosFijosPct / 100);
   const out = {};
-  CLAVES_PRECIO.forEach((k) => { out[k] = Math.round(base * (1 + params.margenes[k] / 100) * (1 + (tasaIva || 0) / 100)); });
+  CLAVES_PRECIO.forEach((k) => { out[k] = Math.round(base * (1 + params.margenes[k] / 100)); });
   return out;
 }
 
-/** Margen (%) que tiene en realidad un precio con IVA, sobre costo + gastos fijos. */
+/** Margen (%) que tiene en realidad un precio, sobre costo (con IVA) + gastos fijos. */
 function margenEfectivo(precio, costo, tasaIva, params) {
   const c = Number(costo);
   if (!(c > 0) || !(Number(precio) > 0)) return null;
   const base = c * (1 + params.gastosFijosPct / 100);
-  return (Number(precio) / (1 + (tasaIva || 0) / 100) / base - 1) * 100;
+  return (Number(precio) / base - 1) * 100;
 }
 
 const fmtPct = (v) => (Math.round(v * 10) / 10).toString().replace(".", ",") + " %";
@@ -945,7 +946,7 @@ function PreciosConfigPage() {
       <div className="page-header">
         <div>
           <h1>Política de precios</h1>
-          <p>Los precios de venta se calculan solos: costo + gastos fijos + margen según el tipo de cliente + IVA. Podés ajustar a mano un precio en el producto para evitar números "feos".</p>
+          <p>Los precios de venta se calculan solos: costo de compra (IVA incluido) + gastos fijos + margen según el tipo de cliente. Podés ajustar a mano un precio en el producto para evitar números "feos".</p>
         </div>
       </div>
       {error ? <div className="form-error">{error}</div> : null}
@@ -987,7 +988,7 @@ function PreciosConfigPage() {
         <div className="card-header"><h3>Ejemplo del cálculo</h3></div>
         <div className="card-body">
           <div className="field" style={{ maxWidth: 240 }}>
-            <label>Costo de ejemplo, sin IVA (Gs.)</label>
+            <label>Costo de ejemplo, con IVA incluido (Gs.)</label>
             <input type="number" min="0" value={ejemploCosto} onChange={(e) => setEjemploCosto(e.target.value)} />
           </div>
           <table className="data-table">
@@ -996,7 +997,7 @@ function PreciosConfigPage() {
               <tr><td>Costo</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(costoEj)}</td>)}</tr>
               <tr><td>+ Gastos fijos ({p.gastosFijosPct} %)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos)}</td>)}</tr>
               <tr><td>+ Margen del tipo de cliente</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos * (1 + p.margenes[k] / 100))} <small>({p.margenes[k]} %)</small></td>)}</tr>
-              <tr style={{ fontWeight: 700 }}><td>+ IVA 10 % = Precio final</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{ejemplo ? nfRep(ejemplo[k]) : "—"}</td>)}</tr>
+              <tr style={{ fontWeight: 700 }}><td>= Precio final (IVA incluido)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{ejemplo ? nfRep(ejemplo[k]) : "—"}</td>)}</tr>
             </tbody>
           </table>
         </div>
@@ -1081,7 +1082,7 @@ function exportarProductosExcel({ items, marcas, lineas, categorias }) {
     "Marca": nombrePorId(marcas, p.marcaId),
     "Línea": nombrePorId(lineas, p.lineaId),
     "Categoría": nombrePorId(categorias, p.categoriaId),
-    "Costo sin IVA (Gs.)": typeof p.costoUltimo === "number" ? p.costoUltimo : "",
+    "Costo con IVA (Gs.)": typeof p.costoUltimo === "number" ? p.costoUltimo : "",
     "Precio cliente final (Gs.)": preciosEfectivosProducto(p).final != null ? preciosEfectivosProducto(p).final : "",
     "Precio rev. minorista (Gs.)": preciosEfectivosProducto(p).revMinorista != null ? preciosEfectivosProducto(p).revMinorista : "",
     "Precio rev. mayorista (Gs.)": preciosEfectivosProducto(p).revMayorista != null ? preciosEfectivosProducto(p).revMayorista : "",
@@ -1613,11 +1614,11 @@ function ProductoFormModal({ initial, params, marcas, lineas, categorias, onClos
             </div>
 
             <div className="field">
-              <label>Costo del producto, sin IVA (Gs.)</label>
+              <label>Costo del producto, con IVA incluido (Gs.)</label>
               <input type="number" min="0" step="1" value={costo} onChange={(e) => setCosto(e.target.value)}
                 placeholder="Se actualiza solo con cada recepción de mercadería" />
               <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>
-                Los precios se calculan solos: costo + gastos fijos ({params.gastosFijosPct} %) + margen del tipo de cliente + IVA.
+                Los precios se calculan solos: costo + gastos fijos ({params.gastosFijosPct} %) + margen del tipo de cliente (el costo ya incluye el IVA).
               </p>
             </div>
             {CLAVES_PRECIO.map((k) => {
