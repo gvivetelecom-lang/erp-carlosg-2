@@ -3,6 +3,36 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.22.0] — Precios automáticos por tipo de cliente
+
+### Agregado
+- Seguridad → Política de precios: porcentaje de gastos fijos (único para
+  todos los productos), margen de cada tipo de cliente y cantidad mínima
+  habitual de los revendedores, con un ejemplo del cálculo en pantalla.
+  Botón "Guardar y recalcular todos los precios".
+- Cálculo automático: costo (sin IVA) + gastos fijos + margen del tipo de
+  cliente + IVA del producto (10 % por defecto), redondeado a guaraníes.
+- Clientes: nuevo campo "Tipo de cliente" (Cliente final, Revendedor
+  minorista, Revendedor mayorista). Define qué precio se cobra.
+- Productos: costo editable y tres precios (uno por tipo de cliente).
+  Cada precio puede ajustarse a mano para evitar números "feos"; el
+  sistema avisa cómo cambia el margen de ese tipo de cliente. Los gastos
+  fijos nunca se alteran. "Volver al automático" restaura el cálculo.
+  Los precios ajustados a mano se marcan con ✎ en el listado.
+- Cada recepción de mercadería recalcula los precios con el nuevo costo
+  (los ajustados a mano se conservan).
+- Punto de venta: el precio sale del tipo de cliente elegido; avisa (sin
+  bloquear) si la venta no llega a la cantidad mínima habitual.
+- Las ventas guardan el tipo de cliente aplicado.
+- Listado y exportaciones de Productos: costo y los tres precios.
+- firestore.rules: nueva colección `parametros` (lectura para todos,
+  escritura admin/gerencia). Hay que republicar las reglas.
+
+### Cambió
+- Se reemplaza el precio mayorista por cantidad (cantidad mayorista) por
+  el precio según el tipo de cliente. Los productos conservan sus campos
+  anteriores hasta que se recalculan.
+
 ## [0.21.0] — Anulación de cobros y de pagos a proveedores
 
 ### Agregado

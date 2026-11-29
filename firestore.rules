@@ -45,6 +45,14 @@ service cloud.firestore {
     /* usuarios/{uid} — perfil de aplicación, separado de Auth      */
     /* ---------------------------------------------------------- */
 
+    match /parametros/{docId} {
+      // Política de precios (gastos fijos y márgenes por tipo de cliente).
+      // La leen todos los usuarios (la usa el punto de venta); la cambia
+      // solo admin/gerencia.
+      allow read: if isSignedIn();
+      allow write: if hasRole(['admin', 'gerencia']);
+    }
+
     match /configuracion/{docId} {
       // Lectura pública a propósito: acá solo vive el nombre de la
       // empresa y el logo, que hay que poder mostrar en la pantalla de

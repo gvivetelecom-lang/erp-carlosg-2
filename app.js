@@ -139,6 +139,7 @@ const MENU = [
     children: [
       { key: "usuarios", label: "Usuarios" },
       { key: "configuracion", label: "Empresa y sucursales" },
+      { key: "precios", label: "Política de precios" },
       { key: "roles", label: "Roles", soon: true },
     ],
   },
@@ -678,7 +679,7 @@ function MaestroCRUD({ collectionName, title, description, fields }) {
                 </td></tr>
               ) : items.map((item) => (
                 <tr key={item.id}>
-                  {fields.map((f) => <td key={f.name}>{item[f.name]}</td>)}
+                  {fields.map((f) => <td key={f.name}>{f.options ? (f.options[item[f.name] || f.default] || "") : item[f.name]}</td>)}
                   <td>
                     <span className={"status-pill " + (item.activo ? "active" : "inactive")}>
                       {item.activo ? "Activo" : "Inactivo"}
@@ -716,7 +717,7 @@ function MaestroCRUD({ collectionName, title, description, fields }) {
 function MaestroFormModal({ fields, initial, onClose, onSave }) {
   const [form, setForm] = useState(() => {
     const base = {};
-    fields.forEach((f) => { base[f.name] = initial[f.name] ?? ""; });
+    fields.forEach((f) => { base[f.name] = initial[f.name] ?? (f.default !== undefined ? f.default : ""); });
     return { ...base, id: initial.id };
   });
   const [saving, setSaving] = useState(false);
@@ -742,11 +743,17 @@ function MaestroFormModal({ fields, initial, onClose, onSave }) {
             {fields.map((f) => (
               <div className="field" key={f.name}>
                 <label>{f.label}</label>
-                <input
-                  required={f.required}
-                  value={form[f.name]}
-                  onChange={(e) => handleChange(f.name, e.target.value)}
-                />
+                {f.options ? (
+                  <select required={f.required} value={form[f.name]} onChange={(e) => handleChange(f.name, e.target.value)}>
+                    {Object.entries(f.options).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                  </select>
+                ) : (
+                  <input
+                    required={f.required}
+                    value={form[f.name]}
+                    onChange={(e) => handleChange(f.name, e.target.value)}
+                  />
+                )}
               </div>
             ))}
           </div>
@@ -758,6 +765,252 @@ function MaestroFormModal({ fields, initial, onClose, onSave }) {
           </div>
         </form>
       </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Política de precios (v0.22.0)                                        */
+/* precio = costo × (1 + gastos fijos) × (1 + margen del tipo de        */
+/* cliente) × (1 + IVA). Se puede ajustar a mano cada precio; eso solo  */
+/* cambia el margen efectivo de ese tipo de cliente, nunca los gastos   */
+/* fijos.                                                               */
+/* ------------------------------------------------------------------ */
+
+const TIPOS_CLIENTE = { final: "Cliente final", revMinorista: "Revendedor minorista", revMayorista: "Revendedor mayorista" };
+const CLAVES_PRECIO = ["final", "revMinorista", "revMayorista"];
+
+const PARAMS_PRECIOS_DEFAULT = {
+  gastosFijosPct: 15,
+  margenes: { final: 30, revMinorista: 25, revMayorista: 20 },
+  cantidadMinima: { revMinorista: 3, revMayorista: 12 },
+};
+
+function mezclarParamsPrecios(d) {
+  const n = (v, def) => (v === undefined || v === null || v === "" || isNaN(Number(v)) ? def : Number(v));
+  const x = d || {};
+  const D = PARAMS_PRECIOS_DEFAULT;
+  return {
+    gastosFijosPct: n(x.gastosFijosPct, D.gastosFijosPct),
+    margenes: {
+      final: n(x.margenes && x.margenes.final, D.margenes.final),
+      revMinorista: n(x.margenes && x.margenes.revMinorista, D.margenes.revMinorista),
+      revMayorista: n(x.margenes && x.margenes.revMayorista, D.margenes.revMayorista),
+    },
+    cantidadMinima: {
+      revMinorista: n(x.cantidadMinima && x.cantidadMinima.revMinorista, D.cantidadMinima.revMinorista),
+      revMayorista: n(x.cantidadMinima && x.cantidadMinima.revMayorista, D.cantidadMinima.revMayorista),
+    },
+  };
+}
+
+function useParametrosPrecios() {
+  const [params, setParams] = useState(mezclarParamsPrecios(null));
+  const [cargado, setCargado] = useState(false);
+  useEffect(() => {
+    const unsub = db.collection("parametros").doc("precios").onSnapshot(
+      (snap) => { setParams(mezclarParamsPrecios(snap.exists ? snap.data() : null)); setCargado(true); },
+      (err) => { console.error(err); setCargado(true); }
+    );
+    return () => unsub();
+  }, []);
+  return { params, cargado };
+}
+
+/** Precios automáticos (con IVA, redondeados a Gs. enteros) a partir del costo sin IVA. */
+function calcularPreciosAuto(costo, tasaIva, params) {
+  const c = Number(costo);
+  if (!(c > 0)) return null;
+  const base = c * (1 + params.gastosFijosPct / 100);
+  const out = {};
+  CLAVES_PRECIO.forEach((k) => { out[k] = Math.round(base * (1 + params.margenes[k] / 100) * (1 + (tasaIva || 0) / 100)); });
+  return out;
+}
+
+/** Margen (%) que tiene en realidad un precio con IVA, sobre costo + gastos fijos. */
+function margenEfectivo(precio, costo, tasaIva, params) {
+  const c = Number(costo);
+  if (!(c > 0) || !(Number(precio) > 0)) return null;
+  const base = c * (1 + params.gastosFijosPct / 100);
+  return (Number(precio) / (1 + (tasaIva || 0) / 100) / base - 1) * 100;
+}
+
+const fmtPct = (v) => (Math.round(v * 10) / 10).toString().replace(".", ",") + " %";
+
+/** Precios vigentes de un producto; para los anteriores a esta versión se usan los campos viejos. */
+function preciosEfectivosProducto(p) {
+  const pr = p.precios || {};
+  const finalViejo = p.precioMinorista != null ? Number(p.precioMinorista) : (p.precioMayorista != null ? Number(p.precioMayorista) : null);
+  const final = pr.final != null ? Number(pr.final) : finalViejo;
+  return {
+    final,
+    revMinorista: pr.revMinorista != null ? Number(pr.revMinorista) : final,
+    revMayorista: pr.revMayorista != null ? Number(pr.revMayorista) : (p.precioMayorista != null ? Number(p.precioMayorista) : final),
+  };
+}
+
+/** Campos de precio a guardar en un producto con un costo dado; los precios ajustados a mano se conservan. */
+function aplicarPreciosAProducto(p, costo, params) {
+  const auto = calcularPreciosAuto(costo, tasaIvaDe(p), params);
+  if (!auto) return null;
+  const manual = p.preciosManual || {};
+  const actual = p.precios || {};
+  const precios = {};
+  const preciosManual = {};
+  CLAVES_PRECIO.forEach((k) => {
+    preciosManual[k] = !!manual[k] && actual[k] != null;
+    precios[k] = preciosManual[k] ? Number(actual[k]) : auto[k];
+  });
+  return { precios, preciosManual, precioMinorista: precios.final, precioMayorista: precios.revMayorista };
+}
+
+/** Recalcula todos los productos con costo cargado (respeta los precios ajustados a mano). */
+async function recalcularPreciosTodos(params) {
+  const snap = await db.collection("productos").get();
+  const cambios = [];
+  let sinCosto = 0;
+  snap.docs.forEach((d) => {
+    const p = d.data();
+    const campos = typeof p.costoUltimo === "number" && p.costoUltimo > 0 ? aplicarPreciosAProducto(p, p.costoUltimo, params) : null;
+    if (!campos) { sinCosto += 1; return; }
+    cambios.push({ ref: d.ref, campos });
+  });
+  for (let i = 0; i < cambios.length; i += 400) {
+    const batch = db.batch();
+    cambios.slice(i, i + 400).forEach((c) => batch.update(c.ref, { ...c.campos, actualizadoEn: firebase.firestore.FieldValue.serverTimestamp() }));
+    await batch.commit();
+  }
+  return { actualizados: cambios.length, sinCosto };
+}
+
+function PreciosConfigPage() {
+  const { params, cargado } = useParametrosPrecios();
+  const [form, setForm] = useState(null);
+  const [guardando, setGuardando] = useState(false);
+  const [toast, setToast] = useState("");
+  const [error, setError] = useState("");
+  const [ejemploCosto, setEjemploCosto] = useState("100000");
+
+  useEffect(() => {
+    if (cargado && !form) {
+      setForm({
+        gastosFijosPct: String(params.gastosFijosPct),
+        mFinal: String(params.margenes.final), mMin: String(params.margenes.revMinorista), mMay: String(params.margenes.revMayorista),
+        cMin: String(params.cantidadMinima.revMinorista), cMay: String(params.cantidadMinima.revMayorista),
+      });
+    }
+  }, [cargado]);
+
+  if (!form) return <div className="card"><div className="card-body">Cargando...</div></div>;
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  const aParams = () => mezclarParamsPrecios({
+    gastosFijosPct: form.gastosFijosPct,
+    margenes: { final: form.mFinal, revMinorista: form.mMin, revMayorista: form.mMay },
+    cantidadMinima: { revMinorista: form.cMin, revMayorista: form.cMay },
+  });
+  const valido = () => {
+    const nums = [form.gastosFijosPct, form.mFinal, form.mMin, form.mMay, form.cMin, form.cMay];
+    if (nums.some((v) => v === "" || isNaN(Number(v)) || Number(v) < 0)) { setError("Completá todos los valores con números iguales o mayores a 0."); return false; }
+    return true;
+  };
+  const showToast = (m) => { setToast(m); setTimeout(() => setToast(""), 4000); };
+
+  const guardar = async (guardarParametros) => {
+    setError("");
+    if (!valido()) return;
+    setGuardando(true);
+    try {
+      const nuevos = aParams();
+      if (guardarParametros) {
+        await db.collection("parametros").doc("precios").set({ ...nuevos, actualizadoEn: firebase.firestore.FieldValue.serverTimestamp() });
+      }
+      const r = await recalcularPreciosTodos(nuevos);
+      showToast(`Listo: ${r.actualizados} productos recalculados${r.sinCosto ? ` · ${r.sinCosto} sin costo cargado (conservan su precio)` : ""}.`);
+    } catch (err) {
+      console.error(err);
+      setError("No se pudo guardar o recalcular. Revisá los permisos.");
+    } finally { setGuardando(false); }
+  };
+
+  const p = aParams();
+  const costoEj = Number(ejemploCosto) || 0;
+  const conGastos = costoEj * (1 + p.gastosFijosPct / 100);
+  const ejemplo = calcularPreciosAuto(costoEj, 10, p);
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Política de precios</h1>
+          <p>Los precios de venta se calculan solos: costo + gastos fijos + margen según el tipo de cliente + IVA. Podés ajustar a mano un precio en el producto para evitar números "feos".</p>
+        </div>
+      </div>
+      {error ? <div className="form-error">{error}</div> : null}
+
+      <div className="card">
+        <div className="card-header"><h3>Porcentajes</h3></div>
+        <div className="card-body">
+          <div className="field" style={{ maxWidth: 280 }}>
+            <label>Gastos fijos (% sobre el costo, para todos los productos)</label>
+            <input type="number" min="0" step="0.1" value={form.gastosFijosPct} onChange={(e) => set("gastosFijosPct", e.target.value)} />
+          </div>
+          <table className="data-table">
+            <thead><tr><th>Tipo de cliente</th><th>Margen (%)</th><th>Cantidad mínima habitual</th></tr></thead>
+            <tbody>
+              <tr>
+                <td>{TIPOS_CLIENTE.final}</td>
+                <td><input type="number" min="0" step="0.1" value={form.mFinal} onChange={(e) => set("mFinal", e.target.value)} style={{ width: 110 }} /></td>
+                <td style={{ color: "var(--color-text-soft)" }}>—</td>
+              </tr>
+              <tr>
+                <td>{TIPOS_CLIENTE.revMinorista}</td>
+                <td><input type="number" min="0" step="0.1" value={form.mMin} onChange={(e) => set("mMin", e.target.value)} style={{ width: 110 }} /></td>
+                <td><input type="number" min="0" step="1" value={form.cMin} onChange={(e) => set("cMin", e.target.value)} style={{ width: 110 }} /></td>
+              </tr>
+              <tr>
+                <td>{TIPOS_CLIENTE.revMayorista}</td>
+                <td><input type="number" min="0" step="0.1" value={form.mMay} onChange={(e) => set("mMay", e.target.value)} style={{ width: 110 }} /></td>
+                <td><input type="number" min="0" step="1" value={form.cMay} onChange={(e) => set("cMay", e.target.value)} style={{ width: 110 }} /></td>
+              </tr>
+            </tbody>
+          </table>
+          <p style={{ fontSize: 12, color: "var(--color-text-soft)", marginBottom: 0 }}>
+            El tipo de cliente (en Facturación → Clientes) decide qué precio se cobra. La cantidad mínima solo genera un aviso en el punto de venta: no cambia el precio.
+          </p>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>Ejemplo del cálculo</h3></div>
+        <div className="card-body">
+          <div className="field" style={{ maxWidth: 240 }}>
+            <label>Costo de ejemplo, sin IVA (Gs.)</label>
+            <input type="number" min="0" value={ejemploCosto} onChange={(e) => setEjemploCosto(e.target.value)} />
+          </div>
+          <table className="data-table">
+            <thead><tr><th>Paso</th>{CLAVES_PRECIO.map((k) => <th key={k} style={{ textAlign: "right" }}>{TIPOS_CLIENTE[k]}</th>)}</tr></thead>
+            <tbody>
+              <tr><td>Costo</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(costoEj)}</td>)}</tr>
+              <tr><td>+ Gastos fijos ({p.gastosFijosPct} %)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos)}</td>)}</tr>
+              <tr><td>+ Margen del tipo de cliente</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos * (1 + p.margenes[k] / 100))} <small>({p.margenes[k]} %)</small></td>)}</tr>
+              <tr style={{ fontWeight: 700 }}><td>+ IVA 10 % = Precio final</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{ejemplo ? nfRep(ejemplo[k]) : "—"}</td>)}</tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <button type="button" className="btn btn-primary" style={{ width: "auto" }} disabled={guardando} onClick={() => guardar(true)}>
+          {guardando ? "Procesando..." : "Guardar y recalcular todos los precios"}
+        </button>
+        <button type="button" className="btn btn-secondary" style={{ width: "auto" }} disabled={guardando} onClick={() => guardar(false)}>
+          Recalcular sin guardar los porcentajes
+        </button>
+      </div>
+      <p style={{ fontSize: 12, color: "var(--color-text-soft)" }}>
+        Se recalculan los productos que tienen costo cargado. Los precios ajustados a mano se conservan. Cada nueva recepción de mercadería también actualiza el precio del producto con su nuevo costo.
+      </p>
+      {toast ? <div className="toast">{toast}</div> : null}
     </div>
   );
 }
@@ -825,9 +1078,10 @@ function exportarProductosExcel({ items, marcas, lineas, categorias }) {
     "Marca": nombrePorId(marcas, p.marcaId),
     "Línea": nombrePorId(lineas, p.lineaId),
     "Categoría": nombrePorId(categorias, p.categoriaId),
-    "Precio mayorista (Gs.)": p.precioMayorista != null ? Number(p.precioMayorista) : "",
-    "Cantidad mayorista": p.cantidadMayorista != null ? Number(p.cantidadMayorista) : "",
-    "Precio minorista (Gs.)": p.precioMinorista != null ? Number(p.precioMinorista) : "",
+    "Costo sin IVA (Gs.)": typeof p.costoUltimo === "number" ? p.costoUltimo : "",
+    "Precio cliente final (Gs.)": preciosEfectivosProducto(p).final != null ? preciosEfectivosProducto(p).final : "",
+    "Precio rev. minorista (Gs.)": preciosEfectivosProducto(p).revMinorista != null ? preciosEfectivosProducto(p).revMinorista : "",
+    "Precio rev. mayorista (Gs.)": preciosEfectivosProducto(p).revMayorista != null ? preciosEfectivosProducto(p).revMayorista : "",
     "IVA": tasaIvaDe(p) === 0 ? "Exenta" : tasaIvaDe(p) + "%",
     "Stock": p.stockTotal != null ? Number(p.stockTotal) : 0,
     "Estado": p.activo ? "Activo" : "Inactivo",
@@ -883,9 +1137,10 @@ async function exportarProductosPDF({ items, marcas, lineas, categorias, empresa
     nombrePorId(marcas, p.marcaId),
     nombrePorId(lineas, p.lineaId),
     nombrePorId(categorias, p.categoriaId),
-    formatearGsPdf(p.precioMayorista),
-    p.cantidadMayorista != null ? p.cantidadMayorista : "",
-    formatearGsPdf(p.precioMinorista),
+    formatearGsPdf(typeof p.costoUltimo === "number" ? p.costoUltimo : null),
+    formatearGsPdf(preciosEfectivosProducto(p).final),
+    formatearGsPdf(preciosEfectivosProducto(p).revMinorista),
+    formatearGsPdf(preciosEfectivosProducto(p).revMayorista),
     tasaIvaDe(p) === 0 ? "Exenta" : tasaIvaDe(p) + "%",
     p.stockTotal != null ? p.stockTotal : 0,
     p.activo ? "Activo" : "Inactivo",
@@ -893,7 +1148,7 @@ async function exportarProductosPDF({ items, marcas, lineas, categorias, empresa
 
   doc.autoTable({
     startY: y + 22,
-    head: [["Código", "Nombre / Descripción", "Cód. barra", "Marca", "Línea", "Categoría", "P. mayorista", "Cant. may.", "P. minorista", "IVA", "Stock", "Estado"]],
+    head: [["Código", "Nombre / Descripción", "Cód. barra", "Marca", "Línea", "Categoría", "Costo", "P. final", "P. rev. min.", "P. rev. may.", "IVA", "Stock", "Estado"]],
     body: filas,
     styles: { fontSize: 7.5, cellPadding: 2 },
     headStyles: { fillColor: [156, 59, 87], textColor: 255 },
@@ -910,6 +1165,7 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
   const [editing, setEditing] = useState(null);
   const [toast, setToast] = useState("");
   const [exportandoPdf, setExportandoPdf] = useState(false);
+  const { params: paramsPrecios } = useParametrosPrecios();
   const [busqueda, setBusqueda] = useState("");
   const [filtroMarca, setFiltroMarca] = useState("");
   const [filtroCategoria, setFiltroCategoria] = useState("");
@@ -1080,9 +1336,10 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
                 <th>Marca</th>
                 <th>Línea</th>
                 <th>Categoría</th>
-                <th>Precio mayorista</th>
-                <th>Cant. mayorista</th>
-                <th>Precio minorista</th>
+                <th>Costo</th>
+                <th>Cliente final</th>
+                <th>Rev. minorista</th>
+                <th>Rev. mayorista</th>
                 <th>IVA</th>
                 <th>Stock</th>
                 <th>Estado</th>
@@ -1091,14 +1348,14 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={14}>Cargando...</td></tr>
+                <tr><td colSpan={15}>Cargando...</td></tr>
               ) : items.length === 0 ? (
-                <tr><td colSpan={14} style={{ color: "var(--color-text-soft)" }}>
+                <tr><td colSpan={15} style={{ color: "var(--color-text-soft)" }}>
                   Todavía no hay productos. Usá "+ Nuevo" para crear el primero
                   {marcas.length === 0 ? " (necesitás al menos una marca cargada)." : "."}
                 </td></tr>
               ) : filtrados.length === 0 ? (
-                <tr><td colSpan={14} style={{ color: "var(--color-text-soft)" }}>
+                <tr><td colSpan={15} style={{ color: "var(--color-text-soft)" }}>
                   Ningún producto coincide con la búsqueda.
                 </td></tr>
               ) : filtrados.map((p) => (
@@ -1123,9 +1380,12 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
                   <td>{nombrePorId(marcas, p.marcaId)}</td>
                   <td>{nombrePorId(lineas, p.lineaId)}</td>
                   <td>{nombrePorId(categorias, p.categoriaId)}</td>
-                  <td>{formatearGs(p.precioMayorista)}</td>
-                  <td>{p.cantidadMayorista != null ? p.cantidadMayorista : "—"}</td>
-                  <td>{formatearGs(p.precioMinorista)}</td>
+                  <td>{typeof p.costoUltimo === "number" ? formatearGs(p.costoUltimo) : "—"}</td>
+                  {CLAVES_PRECIO.map((k) => (
+                    <td key={k} title={p.preciosManual && p.preciosManual[k] ? "Precio ajustado a mano" : ""}>
+                      {formatearGs(preciosEfectivosProducto(p)[k])}{p.preciosManual && p.preciosManual[k] ? " ✎" : ""}
+                    </td>
+                  ))}
                   <td>{tasaIvaDe(p) === 0 ? "Exenta" : tasaIvaDe(p) + "%"}</td>
                   <td>{p.stockTotal != null ? p.stockTotal : 0}</td>
                   <td>
@@ -1150,6 +1410,7 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
 
       {editing !== null ? (
         <ProductoFormModal
+          params={paramsPrecios}
           initial={editing}
           marcas={marcas}
           lineas={lineas}
@@ -1164,7 +1425,7 @@ function ProductosPage({ empresaNombre, logoDataUrl }) {
   );
 }
 
-function ProductoFormModal({ initial, marcas, lineas, categorias, onClose, onSave }) {
+function ProductoFormModal({ initial, params, marcas, lineas, categorias, onClose, onSave }) {
   const [nombre, setNombre] = useState(initial.nombre || "");
   const [imagenDataUrl, setImagenDataUrl] = useState(initial.imagenDataUrl || "");
   const [imagenNueva, setImagenNueva] = useState("");
@@ -1175,10 +1436,26 @@ function ProductoFormModal({ initial, marcas, lineas, categorias, onClose, onSav
   const [marcaId, setMarcaId] = useState(initial.marcaId || "");
   const [lineaId, setLineaId] = useState(initial.lineaId || "");
   const [categoriaId, setCategoriaId] = useState(initial.categoriaId || "");
-  const [precioMayorista, setPrecioMayorista] = useState(initial.precioMayorista != null ? String(initial.precioMayorista) : "");
-  const [cantidadMayorista, setCantidadMayorista] = useState(initial.cantidadMayorista != null ? String(initial.cantidadMayorista) : "");
-  const [precioMinorista, setPrecioMinorista] = useState(initial.precioMinorista != null ? String(initial.precioMinorista) : "");
   const [tasaIva, setTasaIva] = useState(String(initial.tasaIva != null ? initial.tasaIva : 10));
+  const [costo, setCosto] = useState(typeof initial.costoUltimo === "number" ? String(initial.costoUltimo) : "");
+  const efectivosIni = preciosEfectivosProducto(initial);
+  const [manual, setManual] = useState(() => {
+    const m = {};
+    CLAVES_PRECIO.forEach((k) => { m[k] = !!(initial.preciosManual && initial.preciosManual[k] && initial.precios && initial.precios[k] != null); });
+    return m;
+  });
+  const [valores, setValores] = useState(() => {
+    const v = {};
+    CLAVES_PRECIO.forEach((k) => { v[k] = efectivosIni[k] != null ? String(efectivosIni[k]) : ""; });
+    return v;
+  });
+  const auto = calcularPreciosAuto(costo, Number(tasaIva), params);
+  const precioMostrado = (k) => (auto && !manual[k] ? String(auto[k]) : valores[k]);
+  const cambiarPrecio = (k, v) => {
+    setValores((o) => ({ ...o, [k]: v }));
+    setManual((o) => ({ ...o, [k]: auto ? v !== "" && Number(v) !== auto[k] : v !== "" }));
+  };
+  const volverAuto = (k) => { setManual((o) => ({ ...o, [k]: false })); setValores((o) => ({ ...o, [k]: String(auto[k]) })); };
   const [saving, setSaving] = useState(false);
 
   const agregarCodigoAdicional = () => setCodigosAdicionales((arr) => [...arr, ""]);
@@ -1219,11 +1496,19 @@ function ProductoFormModal({ initial, marcas, lineas, categorias, onClose, onSav
       marcaId: marcaId || null,
       lineaId: lineaId || null,
       categoriaId: categoriaId || null,
-      precioMayorista: precioMayorista === "" ? null : Number(precioMayorista),
-      cantidadMayorista: cantidadMayorista === "" ? null : Number(cantidadMayorista),
-      precioMinorista: precioMinorista === "" ? null : Number(precioMinorista),
       tasaIva: Number(tasaIva),
     };
+    if (costo !== "" && Number(costo) >= 0) payload.costoUltimo = Number(costo);
+    const precios = {};
+    CLAVES_PRECIO.forEach((k) => {
+      const v = precioMostrado(k);
+      precios[k] = v === "" ? null : Number(v);
+    });
+    payload.precios = precios;
+    payload.preciosManual = {};
+    CLAVES_PRECIO.forEach((k) => { payload.preciosManual[k] = !!manual[k] && precios[k] != null; });
+    payload.precioMinorista = precios.final;
+    payload.precioMayorista = precios.revMayorista;
     if (imagenNueva) {
       payload.imagenDataUrl = imagenNueva;
     } else if (quitarImagen) {
@@ -1325,27 +1610,34 @@ function ProductoFormModal({ initial, marcas, lineas, categorias, onClose, onSav
             </div>
 
             <div className="field">
-              <label>Precio de venta mayorista (Gs.)</label>
-              <input
-                type="number" min="0" step="1"
-                value={precioMayorista} onChange={(e) => setPrecioMayorista(e.target.value)}
-              />
+              <label>Costo del producto, sin IVA (Gs.)</label>
+              <input type="number" min="0" step="1" value={costo} onChange={(e) => setCosto(e.target.value)}
+                placeholder="Se actualiza solo con cada recepción de mercadería" />
+              <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>
+                Los precios se calculan solos: costo + gastos fijos ({params.gastosFijosPct} %) + margen del tipo de cliente + IVA.
+              </p>
             </div>
-            <div className="field">
-              <label>Cantidad mayorista</label>
-              <input
-                type="number" min="0" step="1"
-                value={cantidadMayorista} onChange={(e) => setCantidadMayorista(e.target.value)}
-                placeholder="A partir de cuántas unidades se aplica el precio mayorista"
-              />
-            </div>
-            <div className="field">
-              <label>Precio de venta minorista (Gs.)</label>
-              <input
-                type="number" min="0" step="1"
-                value={precioMinorista} onChange={(e) => setPrecioMinorista(e.target.value)}
-              />
-            </div>
+            {CLAVES_PRECIO.map((k) => {
+              const valor = precioMostrado(k);
+              const efec = auto && valor !== "" ? margenEfectivo(Number(valor), Number(costo), Number(tasaIva), params) : null;
+              return (
+                <div className="field" key={k}>
+                  <label>Precio {TIPOS_CLIENTE[k].toLowerCase()} (Gs., con IVA)</label>
+                  <input type="number" min="0" step="1" value={valor} onChange={(e) => cambiarPrecio(k, e.target.value)} />
+                  {auto && manual[k] ? (
+                    <div style={{ fontSize: 12, margin: "6px 0 0", padding: "6px 10px", background: "#fff4d6", border: "1px solid #e8d08a", borderRadius: "var(--radius)" }}>
+                      Precio ajustado a mano: el margen de {TIPOS_CLIENTE[k]} pasa de {params.margenes[k]} % a {efec != null ? fmtPct(efec) : "—"}.
+                      Los gastos fijos ({params.gastosFijosPct} %) no se modifican.{" "}
+                      <button type="button" className="icon-btn" onClick={() => volverAuto(k)}>Volver al automático ({formatearGs(auto[k])})</button>
+                    </div>
+                  ) : auto ? (
+                    <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>Automático · margen {params.margenes[k]} %</p>
+                  ) : (
+                    <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>Cargá el costo para calcularlo automáticamente.</p>
+                  )}
+                </div>
+              );
+            })}
             <div className="field">
               <label>IVA</label>
               <select value={tasaIva} onChange={(e) => setTasaIva(e.target.value)}>
@@ -1354,7 +1646,7 @@ function ProductoFormModal({ initial, marcas, lineas, categorias, onClose, onSav
                 <option value="0">Exenta</option>
               </select>
               <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>
-                Los precios de venta incluyen el IVA.
+                Los precios de venta incluyen el IVA. Si cambiás la tasa, se recalculan los precios automáticos.
               </p>
             </div>
           </div>
@@ -1816,6 +2108,8 @@ async function crearRecepcionMercaderia({
     const productoDocs = await Promise.all(productoRefs.map((ref) => tx.get(ref)));
     const contadorRecDoc = await tx.get(contadorRecRef);
     const contadorMovDoc = await tx.get(contadorMovRef);
+    const paramsDoc = await tx.get(db.collection("parametros").doc("precios"));
+    const paramsPrecios = mezclarParamsPrecios(paramsDoc.exists ? paramsDoc.data() : null);
 
     if (!proveedorDoc.exists) throw new Error("El proveedor ya no existe.");
 
@@ -1858,6 +2152,7 @@ async function crearRecepcionMercaderia({
         stockPorDeposito,
         stockTotal,
         costoUltimo: it.costoUnitario,
+        ...(aplicarPreciosAProducto(doc.data(), it.costoUnitario, paramsPrecios) || {}),
         actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
       });
 
@@ -2670,16 +2965,12 @@ function calcularLiquidacionIva(items, descuento) {
   };
 }
 
-/** Precio unitario según cantidad: mayorista si llega al mínimo, si no minorista. */
-function precioUnitarioPara(producto, cantidad) {
-  const may = producto.precioMayorista;
-  const min = producto.precioMinorista;
-  if (producto.cantidadMayorista > 0 && may != null && cantidad >= producto.cantidadMayorista) {
-    return { precio: Number(may), tipoPrecio: "mayorista" };
-  }
-  if (min != null) return { precio: Number(min), tipoPrecio: "minorista" };
-  if (may != null) return { precio: Number(may), tipoPrecio: "mayorista" };
-  return { precio: null, tipoPrecio: null };
+/** Precio unitario según el tipo de cliente (final, revendedor minorista o mayorista). */
+function precioUnitarioPara(producto, cantidad, tipoCliente) {
+  const tipo = TIPOS_CLIENTE[tipoCliente] ? tipoCliente : "final";
+  const ef = preciosEfectivosProducto(producto);
+  const precio = ef[tipo] != null ? ef[tipo] : ef.final;
+  return precio != null ? { precio, tipoPrecio: tipo } : { precio: null, tipoPrecio: null };
 }
 
 async function registrarVenta({
@@ -2703,6 +2994,7 @@ async function registrarVenta({
     const contadorMovDoc = await tx.get(contadorMovRef);
 
     if (clienteRef && !clienteDoc.exists) throw new Error("El cliente ya no existe.");
+    const tipoClienteVenta = clienteDoc && clienteDoc.exists ? (clienteDoc.data().tipoCliente || "final") : "final";
 
     const siguienteVenta = (contadorVentaDoc.exists ? contadorVentaDoc.data().ultimo || 0 : 0) + 1;
     let siguienteMov = contadorMovDoc.exists ? contadorMovDoc.data().ultimo || 0 : 0;
@@ -2717,7 +3009,7 @@ async function registrarVenta({
       if (!doc.exists) throw new Error("Uno de los productos ya no existe.");
       const p = doc.data();
       if (p.activo === false) throw new Error(`"${p.nombre}" está inactivo.`);
-      const { precio, tipoPrecio } = precioUnitarioPara(p, it.cantidad);
+      const { precio, tipoPrecio } = precioUnitarioPara(p, it.cantidad, tipoClienteVenta);
       if (precio == null) throw new Error(`"${p.nombre}" no tiene precio cargado.`);
 
       const stockPorDeposito = { ...(p.stockPorDeposito || {}) };
@@ -2796,6 +3088,7 @@ async function registrarVenta({
       clienteId: clienteId || null,
       clienteNombre: cd ? cd.nombre : "Consumidor final",
       clienteDocumento: cd ? (cd.ruc || null) : null,
+      tipoCliente: tipoClienteVenta,
       items: itemsGuardados,
       totalItems: itemsGuardados.length,
       subtotal,
@@ -3196,7 +3489,7 @@ async function generarComprobanteA4PDF({ venta, nombreDeposito }) {
   doc.save(`comprobante-${venta.codigoVenta}.pdf`);
 }
 
-function PosBuscador({ productos, depositoId, onAgregar }) {
+function PosBuscador({ productos, depositoId, tipoCliente, onAgregar }) {
   const [q, setQ] = useState("");
   const texto = q.trim().toLowerCase();
 
@@ -3244,7 +3537,7 @@ function PosBuscador({ productos, depositoId, onAgregar }) {
             <div className="pos-resultado-vacio">Sin resultados.</div>
           ) : resultados.map((p) => {
             const st = stockEn(p);
-            const { precio } = precioUnitarioPara(p, 1);
+            const { precio } = precioUnitarioPara(p, 1, tipoCliente);
             return (
               <button type="button" key={p.id} className="pos-resultado" disabled={st <= 0} onClick={() => agregar(p)}>
                 <span>
@@ -3268,6 +3561,7 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
   const productos = useColeccionSimple("productos");
   const depositos = useColeccionSimple("depositos");
   const clientes = useColeccionSimple("clientes");
+  const { params: paramsPrecios } = useParametrosPrecios();
 
   const [depositoId, setDepositoId] = useState("");
   const [clienteId, setClienteId] = useState("");
@@ -3289,13 +3583,21 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
   const prod = (id) => productos.find((p) => p.id === id);
   const stockEn = (p) => (p ? (p.stockPorDeposito || {})[depositoId] || 0 : 0);
 
+  const clienteSel = clientes.find((c) => c.id === clienteId);
+  const tipoCliente = clienteSel && TIPOS_CLIENTE[clienteSel.tipoCliente] ? clienteSel.tipoCliente : "final";
+
   const lineas = carrito.map((it) => {
     const p = prod(it.productoId);
     const cant = Number(it.cantidad) || 0;
-    const { precio, tipoPrecio } = p ? precioUnitarioPara(p, cant) : { precio: null, tipoPrecio: null };
+    const { precio, tipoPrecio } = p ? precioUnitarioPara(p, cant, tipoCliente) : { precio: null, tipoPrecio: null };
     return { ...it, p, cant, precio, tipoPrecio, sub: (precio || 0) * cant };
   });
   const subtotal = lineas.reduce((a, l) => a + l.sub, 0);
+  const unidadesVenta = lineas.reduce((a, l) => a + l.cant, 0);
+  const minimoTipo = tipoCliente !== "final" ? paramsPrecios.cantidadMinima[tipoCliente] : 0;
+  const avisoCantidad = minimoTipo > 0 && unidadesVenta > 0 && unidadesVenta < minimoTipo
+    ? `${TIPOS_CLIENTE[tipoCliente]}: la cantidad mínima habitual es ${minimoTipo} y esta venta lleva ${unidadesVenta}. Se aplica igual su precio.`
+    : "";
   const desc = Math.min(Math.max(Math.round(Number(descuento) || 0), 0), subtotal);
   const total = subtotal - desc;
 
@@ -3392,7 +3694,15 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
                   </select>
                 </div>
               </div>
-              <PosBuscador productos={productos} depositoId={depositoId} onAgregar={agregarProducto} />
+              {tipoCliente !== "final" ? (
+                <div style={{ fontSize: 12.5, margin: "8px 0", color: "var(--color-accent)", fontWeight: 600 }}>
+                  Precios de {TIPOS_CLIENTE[tipoCliente]}
+                </div>
+              ) : null}
+              {avisoCantidad ? (
+                <div style={{ fontSize: 12.5, margin: "0 0 8px", padding: "6px 10px", background: "#fff4d6", border: "1px solid #e8d08a", borderRadius: "var(--radius)" }}>{avisoCantidad}</div>
+              ) : null}
+              <PosBuscador productos={productos} depositoId={depositoId} tipoCliente={tipoCliente} onAgregar={agregarProducto} />
             </div>
           </div>
 
@@ -3410,7 +3720,7 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
                       <td>
                         {l.p ? l.p.nombre : "(producto eliminado)"}
                         <div style={{ fontSize: 11.5, color: "var(--color-text-soft)" }}>
-                          Stock: {stockEn(l.p)}{l.tipoPrecio === "mayorista" ? " · precio mayorista" : ""}
+                          Stock: {stockEn(l.p)}{l.tipoPrecio && l.tipoPrecio !== "final" ? ` · precio ${(TIPOS_CLIENTE[l.tipoPrecio] || "").toLowerCase()}` : ""}
                         </div>
                       </td>
                       <td>
@@ -7383,6 +7693,7 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
         fields={[
           { name: "nombre", label: "Nombre / Razón social", required: true },
           { name: "ruc", label: "RUC / C.I." },
+          { name: "tipoCliente", label: "Tipo de cliente (define su precio)", options: TIPOS_CLIENTE, default: "final" },
           { name: "telefono", label: "Teléfono" },
           { name: "email", label: "Email" },
           { name: "direccion", label: "Dirección" },
@@ -7463,6 +7774,10 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
 
   if (moduleKey === "seguridad" && pageKey === "usuarios") {
     return <UsuariosPage currentUid={currentUid} />;
+  }
+
+  if (moduleKey === "seguridad" && pageKey === "precios") {
+    return <PreciosConfigPage />;
   }
 
   if (moduleKey === "seguridad" && pageKey === "configuracion") {
