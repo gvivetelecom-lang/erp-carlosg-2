@@ -3,6 +3,12 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.24.1] — Corrección en Roles y permisos
+
+### Corregido
+- Roles y permisos: la descripción de cada rol se superponía con la
+  columna "Usuarios activos". Ahora el texto se ajusta en varias líneas.
+
 ## [0.24.0] — Roles y permisos
 
 ### Agregado

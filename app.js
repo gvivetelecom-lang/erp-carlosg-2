@@ -7697,8 +7697,8 @@ function RolesPermisosPage({ currentRole, empresaNombre, logoDataUrl }) {
               {roles.map((r) => (
                 <tr key={r}>
                   <td><strong>{(ROLES_INFO[r] || { label: r }).label}</strong><div style={{ fontSize: 11.5, color: "var(--color-text-soft)" }}>{r}</div></td>
-                  <td style={{ maxWidth: 420 }}>{(ROLES_INFO[r] || { desc: "" }).desc}</td>
-                  <td>{activosDe(r).length === 0 ? <span style={{ color: "var(--color-text-soft)" }}>Ninguno</span> : activosDe(r).map((u) => u.nombre || u.email).join(", ")}</td>
+                  <td style={{ whiteSpace: "normal", minWidth: 280, maxWidth: 420 }}>{(ROLES_INFO[r] || { desc: "" }).desc}</td>
+                  <td style={{ whiteSpace: "normal", minWidth: 180 }}>{activosDe(r).length === 0 ? <span style={{ color: "var(--color-text-soft)" }}>Ninguno</span> : activosDe(r).map((u) => u.nombre || u.email).join(", ")}</td>
                 </tr>
               ))}
             </tbody>
