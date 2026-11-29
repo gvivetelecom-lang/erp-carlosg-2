@@ -107,6 +107,7 @@ const MENU = [
     children: [
       { key: "pos", label: "Punto de venta" },
       { key: "ventas", label: "Ventas" },
+      { key: "devoluciones", label: "Devoluciones" },
       { key: "clientes", label: "Clientes" },
       { key: "cajas", label: "Cajas", soon: true },
       { key: "vendedores", label: "Vendedores" },
@@ -3856,6 +3857,7 @@ async function anularVenta({ ventaId, motivo, usuarioId, usuarioNombre }) {
     if (!ventaDoc.exists) throw new Error("La venta ya no existe.");
     const v = ventaDoc.data();
     if (v.estado !== "emitida") throw new Error("Esta venta ya está anulada.");
+    if ((v.totalDevuelto || 0) > 0) throw new Error("Esta venta tiene devoluciones registradas (notas de crédito) y no se puede anular.");
 
     const productoRefs = (v.items || []).map((it) => db.collection("productos").doc(it.productoId));
     const productoDocs = await Promise.all(productoRefs.map((ref) => tx.get(ref)));
@@ -5994,6 +5996,717 @@ function SalidasProductosPage({ currentUid, currentUserName, role }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Facturación · Devoluciones y notas de crédito internas (v0.25.0)     */
+/* Devolución total o parcial de una venta emitida: reingresa stock,    */
+/* descuenta saldo a cobrar y/o reintegra dinero, y emite una nota de   */
+/* crédito interna (sin validez fiscal) en A4.                          */
+/* ------------------------------------------------------------------ */
+
+const METODOS_REINTEGRO = { efectivo: "Efectivo", transferencia: "Transferencia bancaria" };
+
+/**
+ * Calcula (función pura) el valor de una devolución sobre una venta.
+ * cantidades: { [productoId]: cantidad a devolver }.
+ * El valor respeta el descuento proporcional de la venta y nunca supera
+ * lo que queda por devolver (total de la venta − ya devuelto).
+ */
+function calcularDevolucion(v, cantidades) {
+  const previos = { ...(v.itemsDevueltos || {}) };
+  const pendientes = {};
+  Object.entries(cantidades || {}).forEach(([pid, c]) => {
+    const n = Math.floor(Number(c) || 0);
+    if (n > 0) pendientes[pid] = n;
+  });
+  if (Object.keys(pendientes).length === 0) return { error: "Elegí al menos una unidad para devolver." };
+
+  const items = [];
+  (v.items || []).forEach((it) => {
+    const pid = it.productoId;
+    let disponible = it.cantidad;
+    const consumido = Math.min(previos[pid] || 0, disponible);
+    previos[pid] = (previos[pid] || 0) - consumido;
+    disponible -= consumido;
+    const quiere = pendientes[pid] || 0;
+    const toma = Math.min(quiere, disponible);
+    pendientes[pid] = quiere - toma;
+    if (toma > 0) items.push({ ...it, cantidad: toma, subtotal: toma * (it.precioUnitario || 0) });
+  });
+  if (Object.values(pendientes).some((x) => x > 0)) return { error: "Una de las cantidades supera lo que se puede devolver de esta venta." };
+
+  const subtotal = items.reduce((a, it) => a + it.subtotal, 0);
+  const factor = v.subtotal > 0 ? (v.total || 0) / v.subtotal : 1;
+  const yaDevueltoTotal = v.totalDevuelto || 0;
+  const maximo = Math.max((v.total || 0) - yaDevueltoTotal, 0);
+
+  const nuevosDevueltos = { ...(v.itemsDevueltos || {}) };
+  items.forEach((it) => { nuevosDevueltos[it.productoId] = (nuevosDevueltos[it.productoId] || 0) + it.cantidad; });
+  const vendidoPorProducto = {};
+  (v.items || []).forEach((it) => { vendidoPorProducto[it.productoId] = (vendidoPorProducto[it.productoId] || 0) + it.cantidad; });
+  const devuelveTodo = Object.keys(vendidoPorProducto).every((pid) => (nuevosDevueltos[pid] || 0) >= vendidoPorProducto[pid]);
+
+  let total = subtotal - Math.round(subtotal * (1 - factor));
+  if (devuelveTodo || total > maximo) total = maximo; // evita sobrantes por redondeo
+  if (!(total > 0)) return { error: "Esta venta no tiene valor pendiente de devolver." };
+  const descuento = Math.max(subtotal - total, 0);
+  const aplicadoASaldo = Math.min(v.saldoPendiente || 0, total);
+  return {
+    items, subtotal, descuento, total,
+    liquidacionIva: calcularLiquidacionIva(items, descuento),
+    aplicadoASaldo,
+    reintegro: total - aplicadoASaldo,
+    nuevosDevueltos,
+  };
+}
+
+async function crearDevolucion({ ventaId, cantidades, motivo, depositoId, metodoReintegro, cuentaId, observaciones, usuarioId, usuarioNombre }) {
+  if (!motivo || motivo.trim().length < 3) throw new Error("Escribí el motivo de la devolución.");
+  if (!depositoId) throw new Error("Elegí el depósito donde reingresa la mercadería.");
+  const ventaRef = db.collection("ventas").doc(ventaId);
+  const contadorRef = db.collection("contadores").doc("devoluciones");
+  const contadorMovRef = db.collection("contadores").doc("movimientosStock");
+  const devRef = db.collection("devoluciones").doc();
+  let resultado = null;
+
+  await db.runTransaction(async (tx) => {
+    const ventaDoc = await tx.get(ventaRef);
+    if (!ventaDoc.exists) throw new Error("La venta ya no existe.");
+    const v = ventaDoc.data();
+    if (v.estado !== "emitida") throw new Error("La venta está anulada: no se puede devolver.");
+    const calc = calcularDevolucion(v, cantidades);
+    if (calc.error) throw new Error(calc.error);
+
+    const productoIds = Array.from(new Set(calc.items.map((it) => it.productoId)));
+    const productoRefs = productoIds.map((id) => db.collection("productos").doc(id));
+    const productoDocs = await Promise.all(productoRefs.map((r) => tx.get(r)));
+    const clienteRef = v.clienteId && calc.aplicadoASaldo > 0 ? db.collection("clientes").doc(v.clienteId) : null;
+    const clienteDoc = clienteRef ? await tx.get(clienteRef) : null;
+    const contadorDoc = await tx.get(contadorRef);
+    const contadorMovDoc = await tx.get(contadorMovRef);
+    const usaBanco = calc.reintegro > 0 && metodoReintegro !== "efectivo" && !!cuentaId;
+    const ctxBanco = usaBanco ? await leerContextoBanco(tx, [cuentaId]) : null;
+
+    const siguiente = (contadorDoc.exists ? contadorDoc.data().ultimo || 0 : 0) + 1;
+    const codigoDevolucion = "NC-" + String(siguiente).padStart(6, "0");
+    let siguienteMov = contadorMovDoc.exists ? contadorMovDoc.data().ultimo || 0 : 0;
+    const ahora = firebase.firestore.FieldValue.serverTimestamp();
+
+    // Stock: reingreso por producto
+    productoIds.forEach((pid, idx) => {
+      const pd = productoDocs[idx];
+      if (!pd.exists) return;
+      const cant = calc.items.filter((it) => it.productoId === pid).reduce((a, it) => a + it.cantidad, 0);
+      const stockPorDeposito = { ...(pd.data().stockPorDeposito || {}) };
+      stockPorDeposito[depositoId] = (stockPorDeposito[depositoId] || 0) + cant;
+      const stockTotal = Object.values(stockPorDeposito).reduce((a, b) => a + b, 0);
+      tx.update(productoRefs[idx], { stockPorDeposito, stockTotal, actualizadoEn: ahora });
+      siguienteMov += 1;
+      tx.set(db.collection("movimientosStock").doc(), {
+        codigoMovimiento: "M-" + String(siguienteMov).padStart(6, "0"),
+        tipo: "ingreso",
+        productoId: pid,
+        depositoOrigenId: null,
+        depositoDestinoId: depositoId,
+        cantidad: cant,
+        motivo: `Devolución ${codigoDevolucion} de venta ${v.codigoVenta}`,
+        ventaId,
+        codigoVenta: v.codigoVenta,
+        devolucionId: devRef.id,
+        usuarioId,
+        usuarioNombre,
+        fecha: ahora,
+      });
+    });
+    tx.set(contadorMovRef, { ultimo: siguienteMov }, { merge: true });
+
+    // Saldo del cliente
+    if (clienteRef && clienteDoc.exists) {
+      tx.update(clienteRef, {
+        saldoPendiente: Math.max((clienteDoc.data().saldoPendiente || 0) - calc.aplicadoASaldo, 0),
+        actualizadoEn: ahora,
+      });
+    }
+
+    // Venta: seguimiento de lo devuelto
+    tx.update(ventaRef, {
+      itemsDevueltos: calc.nuevosDevueltos,
+      totalDevuelto: (v.totalDevuelto || 0) + calc.total,
+      saldoPendiente: (v.saldoPendiente || 0) - calc.aplicadoASaldo,
+      actualizadoEn: ahora,
+    });
+
+    // Dinero reintegrado
+    const metodo = calc.reintegro > 0 ? (metodoReintegro || "efectivo") : null;
+    let movBancoId = null;
+    if (calc.reintegro > 0) {
+      if (ctxBanco) {
+        const mb = escribirMovBanco(tx, ctxBanco, cuentaId, {
+          tipo: "devolucion", signo: -1, monto: calc.reintegro,
+          concepto: `Devolución ${codigoDevolucion} · ${v.clienteNombre || "Cliente ocasional"}`,
+          origen: "devolucion", origenId: devRef.id, usuarioId, usuarioNombre,
+        });
+        movBancoId = mb.id;
+      }
+      tx.set(db.collection("movimientosFinancieros").doc(), {
+        tipo: "egreso",
+        origen: "devolucion",
+        devolucionId: devRef.id,
+        codigoDevolucion,
+        concepto: `Devolución ${codigoDevolucion} · venta ${v.codigoVenta}`,
+        monto: calc.reintegro,
+        metodo,
+        cuentaBancariaId: usaBanco ? cuentaId : null,
+        usuarioId,
+        usuarioNombre,
+        fecha: ahora,
+      });
+    }
+
+    const doc = {
+      codigoDevolucion,
+      ventaId,
+      codigoVenta: v.codigoVenta,
+      clienteId: v.clienteId || null,
+      clienteNombre: v.clienteNombre || "Cliente ocasional",
+      clienteDocumento: v.clienteDocumento || null,
+      vendedorId: v.vendedorId || null,
+      vendedorNombre: v.vendedorNombre || null,
+      comisionPct: v.comisionPct || 0,
+      depositoId,
+      items: calc.items,
+      subtotal: calc.subtotal,
+      descuento: calc.descuento,
+      total: calc.total,
+      liquidacionIva: calc.liquidacionIva,
+      aplicadoASaldo: calc.aplicadoASaldo,
+      reintegro: calc.reintegro,
+      metodoReintegro: metodo,
+      cuentaBancariaId: usaBanco ? cuentaId : null,
+      cuentaBancariaNombre: ctxBanco ? ctxBanco.cuentas[cuentaId].data.nombre : null,
+      movimientoBancarioId: movBancoId,
+      motivo: motivo.trim(),
+      observaciones: observaciones ? observaciones.trim() : null,
+      estado: "emitida",
+      fiscal: null,
+      usuarioId,
+      usuarioNombre,
+    };
+    tx.set(contadorRef, { ultimo: siguiente }, { merge: true });
+    tx.set(devRef, { ...doc, fecha: ahora });
+    resultado = { id: devRef.id, ...doc };
+  });
+  return resultado;
+}
+
+async function generarNotaCreditoPDF({ dev, nombreDeposito }) {
+  let empresa = {};
+  let sucursal = {};
+  try {
+    const cfg = await db.collection("configuracion").doc("general").get();
+    if (cfg.exists) empresa = cfg.data();
+  } catch (e) { console.warn(e); }
+  try {
+    const sn = await db.collection("sucursales").get();
+    const lista = sn.docs.map((d) => d.data()).filter((s) => s.activo !== false);
+    sucursal = lista.find((s) => s.predeterminada) || lista[0] || {};
+  } catch (e) { console.warn(e); }
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const L = 10, R = 200, ANCHO = R - L, PIE_Y = 287;
+  const nf = (v) => Number(v || 0).toLocaleString("es-PY");
+  const p2 = (x) => String(x).padStart(2, "0");
+  const logoDataUrl = empresa.logoDataUrl || "";
+  const wEtq = (etq) => { doc.setFont(undefined, "bold"); return doc.getTextWidth(etq) + 2; };
+  const fecha = dev.fecha && dev.fecha.toDate ? dev.fecha.toDate() : (dev.fechaLocal || new Date());
+  const fechaTxt = `${p2(fecha.getDate())}/${p2(fecha.getMonth() + 1)}/${fecha.getFullYear()} ${p2(fecha.getHours())}:${p2(fecha.getMinutes())}`;
+
+  doc.setLineWidth(0.3);
+  doc.setDrawColor(0);
+  doc.rect(L, 10, ANCHO, 6);
+  doc.setFont(undefined, "bold");
+  doc.setFontSize(8.5);
+  doc.text("NOTA DE CRÉDITO INTERNA — DOCUMENTO INTERNO SIN VALIDEZ FISCAL", (L + R) / 2, 14.2, { align: "center" });
+
+  const yEmp = 16, altoEmp = 38, xDiv = 135;
+  doc.rect(L, yEmp, ANCHO, altoEmp);
+  doc.line(xDiv, yEmp, xDiv, yEmp + altoEmp);
+  let y = yEmp + 4;
+  if (logoDataUrl) {
+    const dims = await obtenerDimensionesImagen(logoDataUrl);
+    if (dims && dims.w > 0) {
+      let w = 38, h = w * (dims.h / dims.w);
+      if (h > 16) { h = 16; w = h * (dims.w / dims.h); }
+      doc.addImage(logoDataUrl, /^data:image\/jpe?g/i.test(logoDataUrl) ? "JPEG" : "PNG", L + 3, y, w, h);
+      y += h + 3;
+    }
+  }
+  doc.setFont(undefined, "bold");
+  doc.setFontSize(10);
+  doc.text(empresa.empresaNombre || "", L + 3, y + 1);
+  y += 5;
+  doc.setFontSize(8);
+  const lineaEmpresa = (etq, val) => {
+    if (!val) return;
+    const t = doc.splitTextToSize(val, xDiv - L - 8 - wEtq(etq));
+    const x = L + 3 + wEtq(etq);
+    doc.setFont(undefined, "bold"); doc.text(etq, L + 3, y);
+    doc.setFont(undefined, "normal"); doc.text(t, x, y);
+    y += 3.6 * t.length;
+  };
+  lineaEmpresa("Dirección:", sucursal.direccion || empresa.empresaDireccion);
+  lineaEmpresa("Ciudad:", empresa.empresaCiudad);
+  lineaEmpresa("Teléfono:", empresa.empresaTelefono);
+
+  doc.setFontSize(8.5);
+  if (empresa.empresaRuc) {
+    doc.setFont(undefined, "bold"); doc.text("RUC:", xDiv + 4, yEmp + 6);
+    doc.setFont(undefined, "normal"); doc.text(String(empresa.empresaRuc), xDiv + 14, yEmp + 6);
+  }
+  doc.setFont(undefined, "bold");
+  doc.setFontSize(11.5);
+  doc.text("NOTA DE CRÉDITO", xDiv + 4, yEmp + 19);
+  doc.setFontSize(10);
+  doc.text("INTERNA", xDiv + 4, yEmp + 26);
+  doc.setFontSize(12);
+  doc.text(dev.codigoDevolucion, xDiv + 4, yEmp + 34);
+
+  const yDat = yEmp + altoEmp + 1.5;
+  let yc = yDat + 5;
+  doc.setFontSize(8.5);
+  const bloque = [];
+  const linea = (etq, val) => {
+    if (val === null || val === undefined || val === "") return;
+    bloque.push({ etq, lines: doc.splitTextToSize(String(val), ANCHO - 10 - wEtq(etq)) });
+  };
+  doc.setFont(undefined, "bold");
+  linea("Fecha:", fechaTxt);
+  linea("Venta de origen:", dev.codigoVenta);
+  linea("Cliente:", dev.clienteNombre + (dev.clienteDocumento ? ` (${dev.clienteDocumento})` : ""));
+  linea("Motivo de la devolución:", dev.motivo);
+  linea("Mercadería reingresada a:", nombreDeposito);
+  const formaTxt = (dev.aplicadoASaldo > 0 ? `${nf(dev.aplicadoASaldo)} Gs. aplicado al saldo pendiente de la venta` : "")
+    + (dev.aplicadoASaldo > 0 && dev.reintegro > 0 ? "; " : "")
+    + (dev.reintegro > 0 ? `${nf(dev.reintegro)} Gs. reintegrado por ${(METODOS_REINTEGRO[dev.metodoReintegro] || "efectivo").toLowerCase()}${dev.cuentaBancariaNombre ? ` (${dev.cuentaBancariaNombre})` : ""}` : "");
+  linea("Forma de acreditación:", formaTxt);
+  linea("Registrado por:", dev.usuarioNombre);
+  const altoDat = 4 + bloque.reduce((a, b) => a + 4.2 * b.lines.length, 0) + 2;
+  doc.rect(L, yDat, ANCHO, altoDat);
+  bloque.forEach((b) => {
+    const x = L + 3 + wEtq(b.etq);
+    doc.setFont(undefined, "bold"); doc.text(b.etq, L + 3, yc);
+    doc.setFont(undefined, "normal"); doc.text(b.lines, x, yc);
+    yc += 4.2 * b.lines.length;
+  });
+
+  const filas = (dev.items || []).map((it, i) => [
+    String(i + 1), it.codigoInterno || "", it.nombreProducto || "",
+    nf(it.cantidad), nf(it.precioUnitario), nf(it.subtotal),
+  ]);
+  const li = dev.liquidacionIva || {};
+  const foot = [["", "", "Subtotal", "", "", nf(dev.subtotal)]];
+  if (dev.descuento > 0) foot.push(["", "", "Descuento proporcional de la venta", "", "", "-" + nf(dev.descuento)]);
+  foot.push(["", "", "TOTAL ACREDITADO", "", "", nf(dev.total)]);
+  doc.autoTable({
+    startY: yDat + altoDat + 3,
+    head: [["N°", "Código", "Descripción", "Cantidad", "Precio unit. (Gs.)", "Subtotal (Gs.)"]],
+    body: filas,
+    foot,
+    showFoot: "lastPage",
+    theme: "grid",
+    margin: { left: L, right: 210 - R, bottom: 297 - PIE_Y + 4 },
+    styles: { fontSize: 8, cellPadding: 1.6, lineColor: [0, 0, 0], lineWidth: 0.2, textColor: 0, valign: "middle" },
+    headStyles: { fillColor: [235, 235, 235], textColor: 0, halign: "center", fontStyle: "bold" },
+    footStyles: { fillColor: [245, 245, 245], textColor: 0, fontStyle: "bold" },
+    columnStyles: {
+      0: { cellWidth: 10, halign: "center" },
+      1: { cellWidth: 24 },
+      3: { cellWidth: 20, halign: "right" },
+      4: { cellWidth: 32, halign: "right" },
+      5: { cellWidth: 32, halign: "right" },
+    },
+    didParseCell: (d) => { if (d.section === "foot" && d.column.index === 5) d.cell.styles.halign = "right"; },
+  });
+
+  let yC = doc.lastAutoTable.finalY + 4;
+  const altoCierre = 70;
+  if (yC + altoCierre > PIE_Y) { doc.addPage(); yC = 20; }
+  doc.setFontSize(8);
+  doc.setFont(undefined, "normal");
+  doc.text(`IVA incluido — Exenta: ${nf(li.exenta)} · Gravada 5%: ${nf(li.gravada5)} (IVA ${nf(li.iva5)}) · Gravada 10%: ${nf(li.gravada10)} (IVA ${nf(li.iva10)}) · Total IVA: ${nf(li.totalIva)}`, L, yC);
+  yC += 5;
+  if (dev.observaciones) {
+    const xo = L + wEtq("Observaciones:");
+    doc.setFont(undefined, "bold"); doc.text("Observaciones:", L, yC);
+    doc.setFont(undefined, "normal");
+    const t = doc.splitTextToSize(dev.observaciones, ANCHO - (xo - L) - 2);
+    doc.text(t, xo, yC);
+    yC += 4.2 * t.length + 2;
+  }
+  const yFirma = Math.max(yC + 22, PIE_Y - 34);
+  const ancho2 = (ANCHO - 12) / 2;
+  [["Registrado por", dev.usuarioNombre || ""], ["Cliente (nombre, C.I. y firma)", dev.clienteNombre || ""]].forEach(([etq, nombre], i) => {
+    const x = L + i * (ancho2 + 12);
+    doc.line(x, yFirma, x + ancho2, yFirma);
+    doc.setFont(undefined, "bold"); doc.setFontSize(8);
+    doc.text(etq, x + ancho2 / 2, yFirma + 4, { align: "center", maxWidth: ancho2 });
+    doc.setFont(undefined, "normal");
+    if (nombre) doc.text(doc.splitTextToSize(nombre, ancho2)[0], x + ancho2 / 2, yFirma + 8, { align: "center" });
+  });
+
+  const total = doc.getNumberOfPages();
+  for (let i = 1; i <= total; i++) {
+    doc.setPage(i);
+    doc.setFont(undefined, "normal");
+    doc.setFontSize(7);
+    doc.setTextColor(110, 103, 96);
+    doc.text("Documento interno. No es una nota de crédito fiscal ni tiene validez ante la SET.", L, 291);
+    doc.text(`${dev.codigoDevolucion} · Página ${i} de ${total}`, R, 291, { align: "right" });
+    doc.setTextColor(0);
+  }
+  doc.save(`nota-credito-${dev.codigoDevolucion}.pdf`);
+}
+
+function DevolucionForm({ depositos, onCancel, onCrear }) {
+  const [ventas, setVentas] = useState([]);
+  const [cargando, setCargando] = useState(true);
+  const [busqueda, setBusqueda] = useState("");
+  const [venta, setVenta] = useState(null);
+  const [cantidades, setCantidades] = useState({});
+  const [depositoId, setDepositoId] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [observaciones, setObservaciones] = useState("");
+  const [metodo, setMetodo] = useState("efectivo");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const selCuenta = useSeleccionCuentaBancaria(metodo);
+
+  useEffect(() => {
+    const unsub = db.collection("ventas").orderBy("fecha", "desc").limit(300).onSnapshot(
+      (snap) => { setVentas(snap.docs.map((d) => ({ id: d.id, ...d.data() }))); setCargando(false); },
+      (err) => { console.error(err); setCargando(false); }
+    );
+    return () => unsub();
+  }, []);
+
+  const norm = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const terminos = norm(busqueda).split(/\s+/).filter(Boolean);
+  const candidatas = ventas.filter((v) => {
+    if (v.estado !== "emitida") return false;
+    if ((v.totalDevuelto || 0) >= (v.total || 0)) return false;
+    if (terminos.length === 0) return true;
+    const pajar = norm([v.codigoVenta, v.clienteNombre, v.clienteDocumento, (v.items || []).map((it) => it.nombreProducto).join(" ")].join(" "));
+    return terminos.every((t) => pajar.includes(t));
+  }).slice(0, 30);
+
+  const elegir = (v) => {
+    setVenta(v); setCantidades({}); setDepositoId(v.depositoId || ""); setError(""); setMetodo("efectivo");
+  };
+
+  const vendidoDe = (pid) => (venta.items || []).filter((it) => it.productoId === pid).reduce((a, it) => a + it.cantidad, 0);
+  const devueltoDe = (pid) => (venta.itemsDevueltos || {})[pid] || 0;
+  const productosVenta = venta ? Array.from(new Set((venta.items || []).map((it) => it.productoId))) : [];
+  const nombreDe = (pid) => ((venta.items || []).find((it) => it.productoId === pid) || {}).nombreProducto;
+
+  const calc = venta ? calcularDevolucion(venta, cantidades) : null;
+  const hayCalc = calc && !calc.error;
+
+  const setCant = (pid, valor) => {
+    const max = vendidoDe(pid) - devueltoDe(pid);
+    const n = Math.max(0, Math.min(Math.floor(Number(valor) || 0), max));
+    setCantidades((c) => ({ ...c, [pid]: n }));
+  };
+
+  const confirmar = async (e) => {
+    e.preventDefault();
+    setError("");
+    if (!hayCalc) return setError(calc ? calc.error : "Elegí una venta.");
+    if (motivo.trim().length < 3) return setError("Escribí el motivo de la devolución.");
+    if (!depositoId) return setError("Elegí el depósito de reingreso.");
+    if (hayCalc && calc.reintegro > 0 && metodo !== "efectivo" && !selCuenta.cuentaId) {
+      return setError("Elegí la cuenta bancaria desde la que se reintegra, o cambiá a efectivo.");
+    }
+    setSaving(true);
+    try {
+      await onCrear({
+        ventaId: venta.id, cantidades, motivo, depositoId, observaciones,
+        metodoReintegro: calc.reintegro > 0 ? metodo : null,
+        cuentaId: calc.reintegro > 0 && metodo !== "efectivo" ? selCuenta.cuentaId : null,
+      });
+    } catch (err) {
+      console.error(err);
+      setError(err.message || "No se pudo registrar la devolución.");
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Nueva devolución</h1>
+          <p>Elegí la venta, los productos que vuelven y cómo se acredita. Se emite una nota de crédito interna.</p>
+        </div>
+      </div>
+
+      {!venta ? (
+        <div className="card">
+          <div className="card-body">
+            <div className="field">
+              <label>Buscar la venta (código, cliente, documento o producto)</label>
+              <input type="search" autoFocus value={busqueda} onChange={(e) => setBusqueda(e.target.value)} placeholder="Ej.: V-000123 o nombre del cliente" />
+            </div>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead><tr><th>Venta</th><th>Fecha</th><th>Cliente</th><th>Total</th><th>Ya devuelto</th><th></th></tr></thead>
+                <tbody>
+                  {cargando ? <tr><td colSpan={6}>Cargando...</td></tr>
+                    : candidatas.length === 0 ? <tr><td colSpan={6} style={{ color: "var(--color-text-soft)" }}>No hay ventas que coincidan (solo se muestran las últimas 300 ventas vigentes).</td></tr>
+                    : candidatas.map((v) => (
+                      <tr key={v.id}>
+                        <td>{v.codigoVenta}</td>
+                        <td>{v.fecha && v.fecha.toDate ? v.fecha.toDate().toLocaleDateString("es-PY") : "—"}</td>
+                        <td>{v.clienteNombre || "Cliente ocasional"}</td>
+                        <td>{formatoGs(v.total)}</td>
+                        <td>{v.totalDevuelto ? formatoGs(v.totalDevuelto) : "—"}</td>
+                        <td><button type="button" className="icon-btn" onClick={() => elegir(v)}>Elegir</button></td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={onCancel}>Cancelar</button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={confirmar}>
+          <div className="card" style={{ marginBottom: 12 }}>
+            <div className="card-body">
+              <p style={{ margin: "0 0 10px", fontSize: 13.5, lineHeight: 1.6 }}>
+                <strong>{venta.codigoVenta}</strong> · {venta.clienteNombre || "Cliente ocasional"} · Total {formatoGs(venta.total)}
+                {venta.saldoPendiente > 0 ? <> · <strong>Saldo pendiente: {formatoGs(venta.saldoPendiente)}</strong></> : null}
+                {" "}<button type="button" className="icon-btn" onClick={() => setVenta(null)}>Cambiar venta</button>
+              </p>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead><tr><th>Producto</th><th>Vendido</th><th>Ya devuelto</th><th>Devolver ahora</th></tr></thead>
+                  <tbody>
+                    {productosVenta.map((pid) => {
+                      const max = vendidoDe(pid) - devueltoDe(pid);
+                      return (
+                        <tr key={pid}>
+                          <td style={{ whiteSpace: "normal" }}>{nombreDe(pid)}</td>
+                          <td>{vendidoDe(pid)}</td>
+                          <td>{devueltoDe(pid)}</td>
+                          <td>
+                            {max > 0 ? (
+                              <input type="number" min="0" max={max} step="1" style={{ width: 90 }}
+                                value={cantidades[pid] || ""} placeholder="0" onChange={(e) => setCant(pid, e.target.value)} />
+                            ) : <span style={{ color: "var(--color-text-soft)" }}>Devuelto por completo</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div className="card" style={{ marginBottom: 12 }}>
+            <div className="card-body">
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                <div className="field" style={{ flex: "2 1 260px" }}>
+                  <label>Motivo de la devolución</label>
+                  <input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej.: producto con defecto, cambio de opinión" />
+                </div>
+                <div className="field" style={{ flex: "1 1 200px" }}>
+                  <label>Reingresa al depósito</label>
+                  <select value={depositoId} onChange={(e) => setDepositoId(e.target.value)}>
+                    <option value="">Elegir...</option>
+                    {depositos.filter((d) => d.activo !== false).map((d) => <option key={d.id} value={d.id}>{d.nombre}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="field">
+                <label>Observaciones (opcional)</label>
+                <input value={observaciones} onChange={(e) => setObservaciones(e.target.value)} />
+              </div>
+
+              {calc && calc.error ? (
+                <p style={{ fontSize: 13, color: "var(--color-text-soft)", margin: 0 }}>{Object.values(cantidades).some((x) => x > 0) ? calc.error : "Indicá cuántas unidades vuelven."}</p>
+              ) : hayCalc ? (
+                <div style={{ fontSize: 13.5, lineHeight: 1.7 }}>
+                  <div><strong>Valor a acreditar: {formatoGs(calc.total)}</strong>{calc.descuento > 0 ? ` (incluye el descuento proporcional de la venta: −${formatoGs(calc.descuento)})` : ""}</div>
+                  {calc.aplicadoASaldo > 0 ? <div>Se descuenta {formatoGs(calc.aplicadoASaldo)} del saldo pendiente de la venta.</div> : null}
+                  {calc.reintegro > 0 ? (
+                    <div style={{ marginTop: 8 }}>
+                      <div>Se reintegra al cliente: <strong>{formatoGs(calc.reintegro)}</strong></div>
+                      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 8 }}>
+                        <div className="field" style={{ flex: "1 1 200px" }}>
+                          <label>Forma de reintegro</label>
+                          <select value={metodo} onChange={(e) => setMetodo(e.target.value)}>
+                            {Object.entries(METODOS_REINTEGRO).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                          </select>
+                        </div>
+                        <div style={{ flex: "1 1 240px" }}>
+                          <SelectorCuentaBancaria metodo={metodo} sel={selCuenta} etiqueta="Cuenta desde la que se reintegra" />
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {error ? <div className="form-error" style={{ marginTop: 10 }}>{error}</div> : null}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 10 }}>
+            <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={onCancel}>Cancelar</button>
+            <button type="submit" className="btn btn-primary" style={{ width: "auto" }} disabled={saving || !hayCalc}>
+              {saving ? "Registrando..." : "Registrar devolución"}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function DevolucionesPage({ currentUid, currentUserName, role }) {
+  const depositos = useColeccionSimple("depositos");
+  const [devs, setDevs] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [creando, setCreando] = useState(false);
+  const [verDetalle, setVerDetalle] = useState(null);
+  const [busqueda, setBusqueda] = useState("");
+  const [toast, setToast] = useState("");
+  const puedeDevolver = hasActionAccess(role, "pos.devolver");
+
+  useEffect(() => {
+    const unsub = db.collection("devoluciones").orderBy("fecha", "desc").limit(500).onSnapshot(
+      (snap) => { setDevs(snap.docs.map((d) => ({ id: d.id, ...d.data() }))); setLoading(false); },
+      (err) => { console.error(err); setLoading(false); }
+    );
+    return () => unsub();
+  }, []);
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(""), 3500); };
+  const nombreDeposito = (id) => (depositos.find((d) => d.id === id) || {}).nombre || "—";
+  const norm = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const terminos = norm(busqueda).split(/\s+/).filter(Boolean);
+  const filtradas = devs.filter((d) => {
+    if (terminos.length === 0) return true;
+    const pajar = norm([d.codigoDevolucion, d.codigoVenta, d.clienteNombre, d.motivo, (d.items || []).map((it) => it.nombreProducto).join(" ")].join(" "));
+    return terminos.every((t) => pajar.includes(t));
+  });
+
+  const imprimir = async (d) => {
+    try { await generarNotaCreditoPDF({ dev: d, nombreDeposito: nombreDeposito(d.depositoId) }); }
+    catch (err) { console.error(err); showToast("No se pudo generar el PDF."); }
+  };
+
+  const handleCrear = async (datos) => {
+    const d = await crearDevolucion({ ...datos, usuarioId: currentUid, usuarioNombre: currentUserName });
+    setCreando(false);
+    showToast("Devolución registrada. El stock ya se actualizó.");
+    setVerDetalle({ ...d, fechaLocal: new Date() });
+  };
+
+  if (creando) return <DevolucionForm depositos={depositos} onCancel={() => setCreando(false)} onCrear={handleCrear} />;
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Devoluciones</h1>
+          <p>Notas de crédito internas por mercadería devuelta. Reingresan stock y acreditan al cliente (saldo o reintegro). No tienen validez fiscal.</p>
+        </div>
+        {puedeDevolver ? <button className="btn btn-primary" style={{ width: "auto" }} onClick={() => setCreando(true)}>+ Nueva devolución</button> : null}
+      </div>
+
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="card-body">
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Buscar</label>
+            <input type="search" placeholder="Nota de crédito, venta, cliente, motivo o producto..." value={busqueda} onChange={(e) => setBusqueda(e.target.value)} />
+          </div>
+        </div>
+        <div className="card-body" style={{ paddingTop: 0, fontSize: 12.5, color: "var(--color-text-soft)" }}>
+          {filtradas.length} notas de crédito · {formatoGs(filtradas.reduce((a, d) => a + (d.total || 0), 0))} acreditados
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead><tr><th>Nota de crédito</th><th>Fecha</th><th>Venta</th><th>Cliente</th><th>Motivo</th><th>Total</th><th></th></tr></thead>
+            <tbody>
+              {loading ? <tr><td colSpan={7}>Cargando...</td></tr>
+                : filtradas.length === 0 ? <tr><td colSpan={7} style={{ color: "var(--color-text-soft)" }}>{devs.length === 0 ? "Todavía no hay devoluciones." : "Ninguna devolución coincide con la búsqueda."}</td></tr>
+                : filtradas.map((d) => (
+                  <tr key={d.id}>
+                    <td>{d.codigoDevolucion}</td>
+                    <td>{d.fecha && d.fecha.toDate ? d.fecha.toDate().toLocaleString("es-PY") : "—"}</td>
+                    <td>{d.codigoVenta}</td>
+                    <td>{d.clienteNombre}</td>
+                    <td style={{ whiteSpace: "normal", minWidth: 160 }}>{d.motivo}</td>
+                    <td>{formatoGs(d.total)}</td>
+                    <td>
+                      <div className="row-actions">
+                        <button className="icon-btn" onClick={() => setVerDetalle(d)}>Ver</button>
+                        <button className="icon-btn" onClick={() => imprimir(d)}>Imprimir A4</button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {verDetalle ? (
+        <div className="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setVerDetalle(null); }}>
+          <div className="modal">
+            <div className="modal-header">
+              <h3>{verDetalle.codigoDevolucion} · venta {verDetalle.codigoVenta}</h3>
+              <button type="button" className="modal-close" onClick={() => setVerDetalle(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <p style={{ fontSize: 13, margin: "0 0 10px", lineHeight: 1.6 }}>
+                <strong>Cliente:</strong> {verDetalle.clienteNombre}<br />
+                <strong>Motivo:</strong> {verDetalle.motivo}<br />
+                <strong>Reingresó a:</strong> {nombreDeposito(verDetalle.depositoId)}<br />
+                {verDetalle.aplicadoASaldo > 0 ? <><strong>Aplicado al saldo:</strong> {formatoGs(verDetalle.aplicadoASaldo)}<br /></> : null}
+                {verDetalle.reintegro > 0 ? <><strong>Reintegrado:</strong> {formatoGs(verDetalle.reintegro)} ({METODOS_REINTEGRO[verDetalle.metodoReintegro] || "Efectivo"}{verDetalle.cuentaBancariaNombre ? ` · ${verDetalle.cuentaBancariaNombre}` : ""})<br /></> : null}
+                <strong>Registrado por:</strong> {verDetalle.usuarioNombre || "—"}
+              </p>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Subtotal</th></tr></thead>
+                  <tbody>
+                    {(verDetalle.items || []).map((it, i) => (
+                      <tr key={i}><td style={{ whiteSpace: "normal" }}>{it.nombreProducto}</td><td>{it.cantidad}</td><td>{formatoGs(it.precioUnitario)}</td><td>{formatoGs(it.subtotal)}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p style={{ fontWeight: 600 }}>Total acreditado: {formatoGs(verDetalle.total)}</p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={() => setVerDetalle(null)}>Cerrar</button>
+              <button type="button" className="btn btn-primary" style={{ width: "auto" }} onClick={() => imprimir(verDetalle)}>Imprimir A4 (PDF)</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {toast ? <div className="toast">{toast}</div> : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Finanzas · Bancos (v0.19.0)                                          */
 /* Cuentas bancarias, movimientos (depósitos, retiros, transferencias,  */
 /* cobros y pagos acreditados/debitados) y conciliación.                */
@@ -6009,6 +6722,7 @@ const TIPOS_MOV_BANCARIO = {
   pago: "Pago a proveedor",
   anulacion_cobro: "Anulación de cobro",
   anulacion_pago: "Anulación de pago",
+  devolucion: "Devolución a cliente",
 };
 
 function useCuentasBancarias() {
@@ -7619,6 +8333,7 @@ const ETIQUETAS_ACCIONES = {
   "compras.aprobar_oc": "Aprobar órdenes de compra",
   "pos.descuento": "Aplicar descuentos en el punto de venta",
   "pos.anular_venta": "Anular ventas",
+  "pos.devolver": "Registrar devoluciones y notas de crédito",
   "finanzas.conciliar": "Conciliar movimientos bancarios",
   "finanzas.anular_cobro": "Anular cobros a clientes",
   "finanzas.anular_pago": "Anular pagos a proveedores",
@@ -8040,6 +8755,10 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
 
   if (moduleKey === "facturacion" && pageKey === "ventas") {
     return <VentasPage empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} role={role} currentUid={currentUid} currentUserName={currentUserName} />;
+  }
+
+  if (moduleKey === "facturacion" && pageKey === "devoluciones") {
+    return <DevolucionesPage currentUid={currentUid} currentUserName={currentUserName} role={role} />;
   }
 
   if (moduleKey === "facturacion" && pageKey === "vendedores") {

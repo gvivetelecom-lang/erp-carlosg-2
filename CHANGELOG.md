@@ -3,6 +3,28 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.25.0] — Devoluciones y notas de crédito internas
+
+### Agregado
+- Facturación → Devoluciones: devolución total o parcial de una venta
+  vigente, con nota de crédito interna (NC-000001...) en A4 para el
+  legajo (sin validez fiscal).
+- La devolución reingresa el stock al depósito elegido, respeta el
+  descuento proporcional de la venta y se acredita primero contra el
+  saldo pendiente de la venta; el resto se reintegra en efectivo o por
+  transferencia desde una cuenta bancaria (movimiento "Devolución a
+  cliente" en Bancos).
+- Permiso nuevo `pos.devolver` (administrador y gerencia).
+- Reglas de Firestore: colección `devoluciones` y nueva vía de
+  actualización de `ventas` (**hay que volver a publicar firestore.rules**).
+
+### Cambiado
+- Una venta con devoluciones ya no se puede anular.
+
+### Limitaciones conocidas
+- Una devolución no se puede anular.
+- Los informes de ventas y las comisiones todavía no descuentan las devoluciones.
+
 ## [0.24.1] — Corrección en Roles y permisos
 
 ### Corregido

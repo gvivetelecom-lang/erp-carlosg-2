@@ -52,6 +52,7 @@ const ACTION_ACCESS = {
   "compras.aprobar_oc": [ROLES.ADMIN, ROLES.GERENCIA],
   "pos.descuento": [ROLES.ADMIN, ROLES.GERENCIA, ROLES.CAJERO],
   "pos.anular_venta": [ROLES.ADMIN, ROLES.GERENCIA],
+  "pos.devolver": [ROLES.ADMIN, ROLES.GERENCIA],
   "finanzas.conciliar": [ROLES.ADMIN, ROLES.FINANZAS],
   "finanzas.anular_cobro": [ROLES.ADMIN, ROLES.GERENCIA],
   "finanzas.anular_pago": [ROLES.ADMIN, ROLES.GERENCIA],

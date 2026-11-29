@@ -213,7 +213,22 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
         request.resource.data.saldoPendiente > resource.data.saldoPendiente &&
         request.resource.data.saldoPendiente <= resource.data.total;
+      // Devolución (nota de crédito): registra lo devuelto y puede bajar el saldo.
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.estado == 'emitida' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['itemsDevueltos', 'totalDevuelto', 'saldoPendiente', 'actualizadoEn']) &&
+        request.resource.data.totalDevuelto > resource.data.get('totalDevuelto', 0) &&
+        request.resource.data.totalDevuelto <= resource.data.total &&
+        request.resource.data.saldoPendiente >= 0 &&
+        request.resource.data.saldoPendiente <= resource.data.saldoPendiente;
       allow delete: if false;
+    }
+
+    match /devoluciones/{docId} {
+      // Nota de crédito interna. Inmutable: no se edita ni se borra.
+      allow read: if hasRole(['admin', 'gerencia', 'cajero', 'vendedor', 'finanzas']);
+      allow create: if hasRole(['admin', 'gerencia']);
+      allow update, delete: if false;
     }
 
     match /cobros/{docId} {
