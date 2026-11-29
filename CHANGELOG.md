@@ -3,6 +3,30 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.23.0] — Vendedores y comisiones
+
+### Agregado
+- Facturación → Vendedores (admin y gerencia): maestro de vendedores
+  (nombre, C.I., teléfono y % de comisión) y reporte "Ventas y comisiones".
+- Punto de venta: selector opcional "Vendedor". La venta guarda el
+  vendedor y el % de comisión que tenía en ese momento (cambiar el %
+  después solo afecta a las ventas nuevas).
+- Reporte por período: ventas, total con y sin IVA, ticket promedio y
+  comisión de cada vendedor, con el detalle de sus ventas, exportable a
+  Excel y PDF. La comisión se puede calcular sobre el total sin IVA
+  (por defecto) o con IVA. Las ventas anuladas no cuentan; las ventas sin
+  vendedor se agrupan aparte.
+- Informe de ventas: nueva agrupación "Vendedor" (la anterior "Vendedor /
+  usuario" pasa a llamarse "Usuario que registró la venta").
+- firestore.rules: nueva colección `vendedores`. Hay que republicar las
+  reglas.
+- permissions.js: acción `facturacion.vendedores`.
+
+### Limitaciones conocidas
+- Las ventas anteriores a esta versión no tienen vendedor y figuran como
+  "Sin vendedor asignado".
+- Todavía no se registra el pago de las comisiones: es un reporte.
+
 ## [0.22.0] — Precios automáticos por tipo de cliente
 
 ### Agregado

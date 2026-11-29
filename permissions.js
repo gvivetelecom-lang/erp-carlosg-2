@@ -55,6 +55,7 @@ const ACTION_ACCESS = {
   "finanzas.conciliar": [ROLES.ADMIN, ROLES.FINANZAS],
   "finanzas.anular_cobro": [ROLES.ADMIN, ROLES.GERENCIA],
   "finanzas.anular_pago": [ROLES.ADMIN, ROLES.GERENCIA],
+  "facturacion.vendedores": [ROLES.ADMIN, ROLES.GERENCIA],
   "seguridad.gestionar_usuarios": [ROLES.ADMIN],
 };
 

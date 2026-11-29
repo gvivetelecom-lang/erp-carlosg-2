@@ -112,6 +112,7 @@ service cloud.firestore {
       allow delete: if false;
     }
     match /proveedores/{docId}  { allow read: if hasRole(['admin','gerencia','compras','finanzas','deposito']); allow create, update: if hasRole(['admin','gerencia','compras']); allow delete: if false; }
+    match /vendedores/{docId} { allow read: if isSignedIn(); allow create, update: if hasRole(['admin','gerencia']); allow delete: if false; }
     match /clientes/{docId}     { allow read: if isSignedIn(); allow create, update: if hasRole(['admin','gerencia','cajero','vendedor','finanzas']); allow delete: if false; }
 
     /* ---------------------------------------------------------- */

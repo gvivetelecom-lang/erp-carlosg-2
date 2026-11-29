@@ -109,7 +109,7 @@ const MENU = [
       { key: "ventas", label: "Ventas" },
       { key: "clientes", label: "Clientes" },
       { key: "cajas", label: "Cajas", soon: true },
-      { key: "vendedores", label: "Vendedores", soon: true },
+      { key: "vendedores", label: "Vendedores" },
     ],
   },
   {
@@ -750,6 +750,8 @@ function MaestroFormModal({ fields, initial, onClose, onSave }) {
                 ) : (
                   <input
                     required={f.required}
+                    type={f.type || "text"}
+                    {...(f.type === "number" ? { min: "0", max: "100", step: "0.1" } : {})}
                     value={form[f.name]}
                     onChange={(e) => handleChange(f.name, e.target.value)}
                   />
@@ -2974,7 +2976,7 @@ function precioUnitarioPara(producto, cantidad, tipoCliente) {
 }
 
 async function registrarVenta({
-  depositoId, clienteId, items, descuento, pagos, usuarioId, usuarioNombre,
+  depositoId, clienteId, vendedorId, items, descuento, pagos, usuarioId, usuarioNombre,
 }) {
   const ids = items.map((it) => it.productoId);
   if (new Set(ids).size !== ids.length) throw new Error("Hay un producto repetido en el carrito.");
@@ -2983,18 +2985,22 @@ async function registrarVenta({
   const contadorMovRef = db.collection("contadores").doc("movimientosStock");
   const ventaRef = db.collection("ventas").doc();
   const clienteRef = clienteId ? db.collection("clientes").doc(clienteId) : null;
+  const vendedorRef = vendedorId ? db.collection("vendedores").doc(vendedorId) : null;
   const productoRefs = items.map((it) => db.collection("productos").doc(it.productoId));
   let resultado = null;
 
   await db.runTransaction(async (tx) => {
     // Lecturas primero.
     const clienteDoc = clienteRef ? await tx.get(clienteRef) : null;
+    const vendedorDoc = vendedorRef ? await tx.get(vendedorRef) : null;
     const productoDocs = await Promise.all(productoRefs.map((ref) => tx.get(ref)));
     const contadorVentaDoc = await tx.get(contadorVentaRef);
     const contadorMovDoc = await tx.get(contadorMovRef);
 
     if (clienteRef && !clienteDoc.exists) throw new Error("El cliente ya no existe.");
     const tipoClienteVenta = clienteDoc && clienteDoc.exists ? (clienteDoc.data().tipoCliente || "final") : "final";
+    if (vendedorRef && !vendedorDoc.exists) throw new Error("El vendedor ya no existe.");
+    if (vendedorRef && vendedorDoc.data().activo === false) throw new Error("El vendedor elegido está inactivo.");
 
     const siguienteVenta = (contadorVentaDoc.exists ? contadorVentaDoc.data().ultimo || 0 : 0) + 1;
     let siguienteMov = contadorMovDoc.exists ? contadorMovDoc.data().ultimo || 0 : 0;
@@ -3089,6 +3095,9 @@ async function registrarVenta({
       clienteNombre: cd ? cd.nombre : "Consumidor final",
       clienteDocumento: cd ? (cd.ruc || null) : null,
       tipoCliente: tipoClienteVenta,
+      vendedorId: vendedorRef ? vendedorId : null,
+      vendedorNombre: vendedorRef ? vendedorDoc.data().nombre : null,
+      comisionPct: vendedorRef ? (Number(vendedorDoc.data().comisionPct) || 0) : null,
       items: itemsGuardados,
       totalItems: itemsGuardados.length,
       subtotal,
@@ -3561,10 +3570,12 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
   const productos = useColeccionSimple("productos");
   const depositos = useColeccionSimple("depositos");
   const clientes = useColeccionSimple("clientes");
+  const vendedores = useColeccionSimple("vendedores");
   const { params: paramsPrecios } = useParametrosPrecios();
 
   const [depositoId, setDepositoId] = useState("");
   const [clienteId, setClienteId] = useState("");
+  const [vendedorId, setVendedorId] = useState("");
   const [carrito, setCarrito] = useState([]); // [{productoId, cantidad}]
   const [descuento, setDescuento] = useState("");
   const [pagos, setPagos] = useState([{ metodo: "efectivo", monto: "" }]);
@@ -3645,6 +3656,7 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
       const venta = await registrarVenta({
         depositoId,
         clienteId: clienteId || null,
+        vendedorId: vendedorId || null,
         items: lineas.map((l) => ({ productoId: l.productoId, cantidad: l.cant })),
         descuento: desc,
         pagos: pagosEfectivos,
@@ -3693,6 +3705,15 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
                     ))}
                   </select>
                 </div>
+                {vendedores.some((v) => v.activo !== false) ? (
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Vendedor (opcional)</label>
+                    <select value={vendedorId} onChange={(e) => setVendedorId(e.target.value)}>
+                      <option value="">Sin vendedor</option>
+                      {vendedores.filter((v) => v.activo !== false).map((v) => <option key={v.id} value={v.id}>{v.nombre}</option>)}
+                    </select>
+                  </div>
+                ) : null}
               </div>
               {tipoCliente !== "final" ? (
                 <div style={{ fontSize: 12.5, margin: "8px 0", color: "var(--color-accent)", fontWeight: 600 }}>
@@ -4908,6 +4929,191 @@ function PagosProveedoresPage({ currentUid, currentUserName, role }) {
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Facturación · Vendedores y comisiones (v0.23.0)                      */
+/* Maestro de vendedores (con % de comisión) y reporte de ventas y      */
+/* comisiones por período. La comisión de cada venta se calcula con el  */
+/* % que tenía el vendedor al momento de vender.                        */
+/* ------------------------------------------------------------------ */
+
+function VendedoresReporteTab({ empresaNombre, logoDataUrl }) {
+  const [[desde, hasta], setRango] = useState(PRESETS_PERIODO.mes());
+  const [base, setBase] = useState("sinIva");
+  const [ventas, setVentas] = useState(null);
+  const [detalleId, setDetalleId] = useState("");
+  const [aviso, setAviso] = useState("");
+
+  useEffect(() => {
+    if (!desde || !hasta || desde > hasta) { setVentas([]); return; }
+    setVentas(null); setAviso(""); setDetalleId("");
+    db.collection("ventas").where("fecha", ">=", tsInicio(desde)).where("fecha", "<=", tsFin(hasta)).orderBy("fecha", "desc").limit(5000).get()
+      .then((snap) => {
+        setVentas(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        if (snap.size >= 5000) setAviso("Hay más de 5.000 ventas en el período: se muestran las 5.000 más recientes. Acotá las fechas.");
+      })
+      .catch((err) => { console.error(err); setVentas([]); setAviso("No se pudieron leer las ventas (revisá tus permisos)."); });
+  }, [desde, hasta]);
+
+  const lista = ventas || [];
+  const validas = lista.filter((v) => v.estado === "emitida");
+  const anuladas = lista.length - validas.length;
+  const conComision = validas.map((v) => {
+    const iva = (v.liquidacionIva || calcularLiquidacionIva(v.items || [], v.descuento)).totalIva || 0;
+    const neto = (v.total || 0) - iva;
+    const baseCom = base === "sinIva" ? neto : (v.total || 0);
+    const pct = Number(v.comisionPct) || 0;
+    return { ...v, neto, comision: Math.round(baseCom * pct / 100), vendedorKey: v.vendedorId || "_sin" };
+  });
+
+  const mapa = {};
+  conComision.forEach((v) => {
+    const g = mapa[v.vendedorKey] || (mapa[v.vendedorKey] = { key: v.vendedorKey, vendedor: v.vendedorId ? (v.vendedorNombre || "—") : "Sin vendedor asignado", ventas: 0, total: 0, neto: 0, comision: 0 });
+    g.ventas += 1; g.total += v.total || 0; g.neto += v.neto; g.comision += v.comision;
+  });
+  const filas = Object.values(mapa).sort((a, b) => b.total - a.total).map((g) => ({
+    ...g, promedio: g.ventas ? g.total / g.ventas : 0, pctProm: (base === "sinIva" ? g.neto : g.total) ? (g.comision / (base === "sinIva" ? g.neto : g.total)) * 100 : 0,
+  }));
+  const totales = {
+    vendedor: "TOTAL", ventas: filas.reduce((a, f) => a + f.ventas, 0), total: filas.reduce((a, f) => a + f.total, 0),
+    neto: filas.reduce((a, f) => a + f.neto, 0), comision: filas.reduce((a, f) => a + f.comision, 0),
+  };
+  const columnas = [
+    { key: "vendedor", label: "Vendedor", tipo: "txt" },
+    { key: "ventas", label: "N° de ventas", tipo: "num" },
+    { key: "total", label: "Total vendido (con IVA)", tipo: "gs" },
+    { key: "neto", label: "Total sin IVA", tipo: "gs" },
+    { key: "promedio", label: "Ticket promedio", tipo: "gs" },
+    { key: "pctProm", label: "Comisión %", tipo: "pct" },
+    { key: "comision", label: "Comisión (Gs.)", tipo: "gs" },
+  ];
+  const baseTxt = base === "sinIva" ? "comisión sobre el total sin IVA" : "comisión sobre el total con IVA";
+  const nombreArchivo = `ventas-por-vendedor_${desde}_${hasta}`;
+  const subtitulo = `Período ${desde.split("-").reverse().join("/")} al ${hasta.split("-").reverse().join("/")} · ${baseTxt}`;
+  const detalle = detalleId ? conComision.filter((v) => v.vendedorKey === detalleId) : [];
+  const fmtFecha = (t) => (t && t.toDate ? t.toDate().toLocaleString("es-PY") : "—");
+
+  return (
+    <div>
+      <div className="card">
+        <div className="card-body">
+          <ReporteFiltroPeriodo desde={desde} hasta={hasta} onCambiar={(d, h) => setRango([d, h])} />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end", marginTop: 12 }}>
+            <div className="field" style={{ maxWidth: 300, marginBottom: 0 }}>
+              <label>Calcular la comisión sobre</label>
+              <select value={base} onChange={(e) => setBase(e.target.value)}>
+                <option value="sinIva">Total de la venta sin IVA</option>
+                <option value="conIva">Total de la venta con IVA</option>
+              </select>
+            </div>
+            <ReporteAcciones
+              deshabilitado={!ventas || filas.length === 0}
+              onExcel={() => exportarReporteExcel({ nombreArchivo, hoja: "Vendedores", columnas, filas, totales })}
+              onPdf={() => exportarReportePDF({ nombreArchivo, titulo: "Ventas y comisiones por vendedor", subtitulo, columnas, filas, totales, empresaNombre, logoDataUrl, horizontal: true })}
+            />
+          </div>
+          {aviso ? <div className="form-error" style={{ marginTop: 10 }}>{aviso}</div> : null}
+        </div>
+      </div>
+
+      <ReporteKpis items={[
+        { label: "Total vendido", value: formatoGs(totales.total), sub: `${validas.length} ventas${anuladas ? ` · ${anuladas} anuladas (no cuentan)` : ""}` },
+        { label: "Comisiones del período", value: formatoGs(totales.comision) },
+        { label: "Vendedores con ventas", value: String(filas.filter((f) => f.key !== "_sin").length) },
+      ]} />
+
+      <div className="card">
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>{columnas.map((c) => <th key={c.key} style={c.tipo !== "txt" ? { textAlign: "right" } : null}>{c.label}</th>)}<th></th></tr>
+            </thead>
+            <tbody>
+              {ventas === null ? (
+                <tr><td colSpan={columnas.length + 1}>Cargando...</td></tr>
+              ) : filas.length === 0 ? (
+                <tr><td colSpan={columnas.length + 1} style={{ color: "var(--color-text-soft)" }}>Sin ventas en el período elegido.</td></tr>
+              ) : filas.map((f) => (
+                <tr key={f.key}>
+                  {columnas.map((c) => <td key={c.key} style={c.tipo !== "txt" ? { textAlign: "right" } : null}>{formatearCeldaReporte(c, f[c.key])}</td>)}
+                  <td><button className="icon-btn" onClick={() => setDetalleId(detalleId === f.key ? "" : f.key)}>{detalleId === f.key ? "Ocultar" : "Ver ventas"}</button></td>
+                </tr>
+              ))}
+            </tbody>
+            {filas.length > 0 ? (
+              <tfoot><tr>{columnas.map((c) => <td key={c.key} style={{ fontWeight: 700, ...(c.tipo !== "txt" ? { textAlign: "right" } : null) }}>{formatearCeldaReporte(c, totales[c.key])}</td>)}<td></td></tr></tfoot>
+            ) : null}
+          </table>
+        </div>
+        <div className="card-body" style={{ fontSize: 12, color: "var(--color-text-soft)" }}>
+          La comisión de cada venta usa el porcentaje que tenía el vendedor cuando se hizo la venta. Las ventas a crédito cuentan completas, aunque todavía no estén cobradas.
+        </div>
+      </div>
+
+      {detalleId ? (
+        <div className="card" style={{ marginTop: 12 }}>
+          <div className="card-header"><h3>Ventas de {(filas.find((f) => f.key === detalleId) || {}).vendedor}</h3></div>
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead><tr><th>Venta</th><th>Fecha</th><th>Cliente</th><th style={{ textAlign: "right" }}>Total</th><th style={{ textAlign: "right" }}>% com.</th><th style={{ textAlign: "right" }}>Comisión</th></tr></thead>
+              <tbody>
+                {detalle.map((v) => (
+                  <tr key={v.id}>
+                    <td>{v.codigoVenta}</td><td>{fmtFecha(v.fecha)}</td><td>{v.clienteNombre || "Consumidor final"}</td>
+                    <td style={{ textAlign: "right" }}>{nfRep(v.total)}</td>
+                    <td style={{ textAlign: "right" }}>{Number(v.comisionPct) || 0} %</td>
+                    <td style={{ textAlign: "right" }}>{nfRep(v.comision)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function VendedoresPage({ role, empresaNombre, logoDataUrl }) {
+  const [tab, setTab] = useState("reporte");
+  if (!hasActionAccess(role, "facturacion.vendedores")) {
+    return (
+      <div className="card"><div className="card-body">Esta sección es solo para administración y gerencia.</div></div>
+    );
+  }
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
+        {[["reporte", "Ventas y comisiones"], ["maestro", "Vendedores"]].map(([k, t]) => (
+          <button key={k} type="button" className={"btn " + (tab === k ? "btn-primary" : "btn-secondary")} style={{ width: "auto" }} onClick={() => setTab(k)}>{t}</button>
+        ))}
+      </div>
+      {tab === "reporte" ? (
+        <div>
+          <div className="page-header">
+            <div>
+              <h1>Ventas y comisiones por vendedor</h1>
+              <p>Cada venta del punto de venta puede asignarse a un vendedor. Acá se ve cuánto vendió cada uno y su comisión.</p>
+            </div>
+          </div>
+          <VendedoresReporteTab empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} />
+        </div>
+      ) : (
+        <MaestroCRUD
+          collectionName="vendedores"
+          title="Vendedores"
+          description="Personas que venden y cobran comisión. Se eligen en el punto de venta al registrar cada venta. Cambiar el porcentaje solo afecta a las ventas nuevas."
+          fields={[
+            { name: "nombre", label: "Nombre", required: true },
+            { name: "documento", label: "C.I." },
+            { name: "telefono", label: "Teléfono" },
+            { name: "comisionPct", label: "Comisión (% sobre la venta)", type: "number", required: true, default: "0" },
+          ]}
+        />
+      )}
     </div>
   );
 }
@@ -6603,6 +6809,8 @@ function InformeVentasPage({ empresaNombre, logoDataUrl }) {
       (v.pagos || []).forEach((p) => acumularGrupo(mapa, p.metodo, METODOS_PAGO[p.metodo] || p.metodo, 1, 0, p.monto || 0));
     } else if (agrupar === "cliente") {
       acumularGrupo(mapa, v.clienteId || "cf", v.clienteNombre || "Consumidor final", 1, unidades, v.total || 0);
+    } else if (agrupar === "vendedor") {
+      acumularGrupo(mapa, v.vendedorId || "_sin", v.vendedorId ? (v.vendedorNombre || "—") : "Sin vendedor", 1, unidades, v.total || 0);
     } else if (agrupar === "usuario") {
       acumularGrupo(mapa, v.usuarioId || "-", v.usuarioNombre || "—", 1, unidades, v.total || 0);
     } else if (agrupar === "dia" && fecha) {
@@ -6615,7 +6823,7 @@ function InformeVentasPage({ empresaNombre, logoDataUrl }) {
   const sumaGrupos = grupos.reduce((a, g) => a + g.monto, 0) || 1;
   const filas = grupos.map((g) => ({ ...g, pct: (g.monto / sumaGrupos) * 100 }));
 
-  const etiquetaGrupo = { producto: "Producto", cliente: "Cliente", pago: "Forma de pago", dia: "Día", usuario: "Vendedor / usuario" }[agrupar];
+  const etiquetaGrupo = { producto: "Producto", cliente: "Cliente", pago: "Forma de pago", dia: "Día", usuario: "Usuario que registró", vendedor: "Vendedor" }[agrupar];
   const columnas = [
     { key: "grupo", label: etiquetaGrupo, tipo: "txt" },
     { key: "ventas", label: "N° de ventas", tipo: "num" },
@@ -6652,7 +6860,8 @@ function InformeVentasPage({ empresaNombre, logoDataUrl }) {
               <option value="cliente">Cliente</option>
               <option value="pago">Forma de pago</option>
               <option value="dia">Día</option>
-              <option value="usuario">Vendedor / usuario</option>
+              <option value="vendedor">Vendedor</option>
+              <option value="usuario">Usuario que registró la venta</option>
             </select>
           </div>
           {aviso ? <div className="form-error" style={{ marginTop: 10 }}>{aviso}</div> : null}
@@ -7682,6 +7891,10 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
 
   if (moduleKey === "facturacion" && pageKey === "ventas") {
     return <VentasPage empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} role={role} currentUid={currentUid} currentUserName={currentUserName} />;
+  }
+
+  if (moduleKey === "facturacion" && pageKey === "vendedores") {
+    return <VendedoresPage role={role} empresaNombre={empresaNombre} logoDataUrl={logoDataUrl} />;
   }
 
   if (moduleKey === "facturacion" && pageKey === "clientes") {
