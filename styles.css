@@ -511,6 +511,19 @@ table.data-table {
   white-space: nowrap;
 }
 
+/* v0.27.2 — Tablas anchas: la columna de botones (Ver, Editar, Anular...)
+   queda fija a la derecha para que nunca se pierda al desplazar la tabla. */
+.data-table td:last-child:has(.row-actions, .icon-btn, .btn),
+.data-table th:last-child:empty {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--color-surface);
+  box-shadow: -8px 0 8px -8px rgba(0, 0, 0, 0.18);
+}
+.data-table tbody tr:hover td:last-child:has(.row-actions, .icon-btn, .btn) { background: #FAFAF8; }
+.icon-btn { white-space: nowrap; }
+
 .data-table tbody tr:hover { background: rgba(0,0,0,0.015); }
 .data-table tbody tr:last-child td { border-bottom: none; }
 
@@ -817,3 +830,9 @@ table.data-table {
 .dash-bar-valor { font-size: 10.5px; color: var(--color-text-soft); margin-bottom: 3px; white-space: nowrap; }
 .dash-bar-etq { font-size: 11px; color: var(--color-text-soft); margin-top: 4px; }
 @media (max-width: 860px) { .dash-grid { grid-template-columns: 1fr; } }
+
+/* v0.27.2 — Pantallas medianas: celdas más compactas para que entren más columnas. */
+@media (max-width: 1500px) {
+  .data-table th,
+  .data-table td { padding-left: 10px; padding-right: 10px; }
+}

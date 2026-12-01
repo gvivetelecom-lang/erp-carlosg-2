@@ -3,6 +3,17 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.27.2] — Botones siempre visibles en las tablas
+
+### Corregido
+- En todas las páginas con tablas anchas (Recepción de mercadería,
+  Productos, Ventas, etc.) los botones de la última columna (Ver, Editar,
+  Anular, Imprimir...) quedaban cortados y había que desplazar la tabla.
+  Ahora esa columna queda fija a la derecha y siempre se ve.
+- Celdas un poco más compactas en pantallas medianas para que entren más
+  columnas.
+- Solo cambia styles.css; no cambia firestore.rules.
+
 ## [0.27.1] — Anular cobros de ventas ya anuladas
 
 ### Corregido
