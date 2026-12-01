@@ -4667,7 +4667,7 @@ function CuentasCobrarPage({ currentUid, currentUserName, role }) {
         <AnularDocumentoModal
           titulo={`Anular cobro ${anulando.codigoCobro}`}
           resumen={`${formatoGs(anulando.monto)} · ${anulando.clienteNombre}`}
-          aviso={`Las ventas ${(anulando.imputaciones || []).map((x) => x.codigoVenta).join(", ")} vuelven a tener ese saldo pendiente y la deuda del cliente se restituye.${anulando.cuentaBancariaId ? " También se revierte el ingreso en la cuenta bancaria." : ""}`}
+          aviso={`Las ventas ${(anulando.imputaciones || []).map((x) => x.codigoVenta).join(", ")} vuelven a tener ese saldo pendiente y la deuda del cliente se restituye (las ventas que ya estén anuladas no recuperan deuda: solo se revierte el dinero cobrado).${anulando.cuentaBancariaId ? " También se revierte el ingreso en la cuenta bancaria." : ""}`}
           onClose={() => setAnulando(null)}
           onConfirmar={async (motivo) => {
             await anularCobro({ cobroId: anulando.id, motivo, usuarioId: currentUid, usuarioNombre: currentUserName });
@@ -5291,20 +5291,22 @@ async function anularCobro({ cobroId, motivo, usuarioId, usuarioNombre }) {
 
     ventaDocs.forEach((vd) => {
       if (!vd.exists) throw new Error("Una de las ventas del cobro ya no existe.");
-      if (vd.data().estado !== "emitida") {
-        throw new Error(`La venta ${vd.data().codigoVenta} está anulada: este cobro ya no se puede anular desde acá.`);
-      }
     });
 
+    // Las ventas ya anuladas no vuelven a tener deuda (la anulación de la venta
+    // ya canceló ese saldo): para ellas solo se revierte el dinero cobrado.
+    let restituir = 0;
     ventaDocs.forEach((vd, i) => {
+      if (vd.data().estado !== "emitida") return;
+      restituir += c.imputaciones[i].monto;
       tx.update(ventaRefs[i], {
         saldoPendiente: (vd.data().saldoPendiente || 0) + c.imputaciones[i].monto,
         actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
       });
     });
-    if (clienteDoc.exists) {
+    if (clienteDoc.exists && restituir > 0) {
       tx.update(clienteRef, {
-        saldoPendiente: (clienteDoc.data().saldoPendiente || 0) + c.monto,
+        saldoPendiente: (clienteDoc.data().saldoPendiente || 0) + restituir,
         actualizadoEn: firebase.firestore.FieldValue.serverTimestamp(),
       });
     }

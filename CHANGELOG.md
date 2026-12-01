@@ -3,6 +3,18 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.27.1] — Anular cobros de ventas ya anuladas
+
+### Corregido
+- Cuentas a cobrar: un cobro cuya venta ya estaba anulada no se podía
+  anular ("ya no se puede anular desde acá"). Ahora se puede: se revierte
+  el dinero cobrado (movimiento financiero y, si hubo, bancario) y se
+  marca el cobro como anulado. La venta anulada no recupera deuda ni se
+  modifica el saldo del cliente por ella.
+- Si el cobro incluía ventas vigentes y anuladas, solo las vigentes
+  recuperan su saldo pendiente.
+- No cambia firestore.rules.
+
 ## [0.27.0] — Anulación de recepciones de mercadería
 
 ### Agregado
