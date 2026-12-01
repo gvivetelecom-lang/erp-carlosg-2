@@ -3,6 +3,30 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.27.0] — Anulación de recepciones de mercadería
+
+### Agregado
+- Compras → Recepción de mercadería: botón "Anular" (en la lista y en el
+  detalle) con motivo obligatorio. La recepción queda marcada como
+  anulada y no se borra.
+- Al anular: se saca del depósito la mercadería que había ingresado
+  (movimiento de egreso "Anulación de recepción RC-..."), se restituye el
+  costo anterior del producto con sus precios automáticos (solo si esta
+  era la última compra de ese producto) y, si venía de una orden de
+  compra, la orden vuelve a Pendiente o Parcial.
+- No se puede anular si la mercadería ya salió del depósito (venta,
+  traslado, salida) ni si la factura a crédito ya tiene pagos aplicados
+  (primero hay que anular esos pagos).
+- Permiso nuevo `compras.anular_recepcion` (administrador y gerencia).
+- Las recepciones anuladas no cuentan en el informe de compras ni en
+  cuentas a pagar.
+- Reglas de Firestore: nueva vía de actualización de `recepciones`
+  (**hay que volver a publicar firestore.rules**).
+
+### Limitaciones conocidas
+- Si el producto no tiene una compra anterior registrada, el costo no se
+  modifica al anular.
+
 ## [0.26.0] — Toma de inventario físico
 
 ### Agregado

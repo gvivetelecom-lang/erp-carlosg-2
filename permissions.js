@@ -51,6 +51,7 @@ const ACTION_ACCESS = {
   "stock.cerrar_inventario": [ROLES.ADMIN, ROLES.GERENCIA],
   "stock.anular_salida": [ROLES.ADMIN, ROLES.GERENCIA],
   "compras.aprobar_oc": [ROLES.ADMIN, ROLES.GERENCIA],
+  "compras.anular_recepcion": [ROLES.ADMIN, ROLES.GERENCIA],
   "pos.descuento": [ROLES.ADMIN, ROLES.GERENCIA, ROLES.CAJERO],
   "pos.anular_venta": [ROLES.ADMIN, ROLES.GERENCIA],
   "pos.devolver": [ROLES.ADMIN, ROLES.GERENCIA],

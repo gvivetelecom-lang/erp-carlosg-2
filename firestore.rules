@@ -185,6 +185,12 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoPendiente', 'actualizadoEn']) &&
         request.resource.data.saldoPendiente > resource.data.saldoPendiente &&
         request.resource.data.saldoPendiente <= resource.data.total;
+      // Anulación de la recepción (una sola vez): deja el saldo en 0 y registra quién y por qué.
+      allow update: if hasRole(['admin', 'gerencia']) &&
+        resource.data.get('estado', 'vigente') != 'anulada' &&
+        request.resource.data.estado == 'anulada' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'saldoPendiente', 'motivoAnulacion', 'anuladaPorId', 'anuladaPorNombre', 'anuladaEn', 'actualizadoEn']) &&
+        request.resource.data.saldoPendiente == 0;
       allow delete: if false;
     }
 

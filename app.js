@@ -2219,6 +2219,120 @@ async function crearRecepcionMercaderia({
   });
 }
 
+/**
+ * Anula una recepción de mercadería: saca del depósito lo que había entrado,
+ * restituye el costo anterior (si esta era la última compra del producto) y
+ * devuelve a la orden de compra lo recibido. No se puede anular si la factura
+ * a crédito ya tiene pagos o si la mercadería ya no está en el depósito.
+ */
+async function anularRecepcion({ recepcionId, motivo, usuarioId, usuarioNombre }) {
+  const recRef = db.collection("recepciones").doc(recepcionId);
+  const contadorMovRef = db.collection("contadores").doc("movimientosStock");
+
+  // Costo anterior de cada producto (consulta previa: una transacción no admite consultas).
+  const recSnap = await recRef.get();
+  if (!recSnap.exists) throw new Error("La recepción ya no existe.");
+  const recPrevia = { id: recSnap.id, ...recSnap.data() };
+  const msDe = (t) => (t && t.toMillis ? t.toMillis() : t && t.toDate ? t.toDate().getTime() : 0);
+  const otrasSnap = await db.collection("recepciones").orderBy("fecha", "desc").limit(500).get();
+  const otras = otrasSnap.docs.filter((d) => d.id !== recepcionId && d.data().estado !== "anulada").map((d) => d.data());
+  const costoTras = {};
+  (recPrevia.items || []).forEach((it) => {
+    const contiene = (o) => (o.items || []).find((x) => x.productoId === it.productoId);
+    const hayPosterior = otras.some((o) => msDe(o.fecha) > msDe(recPrevia.fecha) && contiene(o));
+    const previa = otras.find((o) => msDe(o.fecha) < msDe(recPrevia.fecha) && contiene(o));
+    costoTras[it.productoId] = hayPosterior || !previa ? null : contiene(previa).costoUnitario;
+  });
+
+  await db.runTransaction(async (tx) => {
+    const recDoc = await tx.get(recRef);
+    if (!recDoc.exists) throw new Error("La recepción ya no existe.");
+    const r = recDoc.data();
+    if (r.estado === "anulada") throw new Error("Esta recepción ya está anulada.");
+    if (r.condicion === "credito" && (r.saldoPendiente || 0) < (r.total || 0)) {
+      throw new Error("Esta factura a crédito ya tiene pagos aplicados. Anulá primero los pagos en Finanzas → Pagos a proveedores.");
+    }
+
+    const porProducto = {};
+    (r.items || []).forEach((it) => { porProducto[it.productoId] = (porProducto[it.productoId] || 0) + it.cantidad; });
+    const productoIds = Object.keys(porProducto);
+    const productoRefs = productoIds.map((id) => db.collection("productos").doc(id));
+    const productoDocs = await Promise.all(productoRefs.map((x) => tx.get(x)));
+    const ordenRef = r.ordenCompraId ? db.collection("ordenesCompra").doc(r.ordenCompraId) : null;
+    const ordenDoc = ordenRef ? await tx.get(ordenRef) : null;
+    const contadorMovDoc = await tx.get(contadorMovRef);
+    const paramsDoc = await tx.get(db.collection("parametros").doc("precios"));
+    const paramsPrecios = mezclarParamsPrecios(paramsDoc.exists ? paramsDoc.data() : null);
+
+    // La mercadería tiene que seguir en el depósito donde entró.
+    productoDocs.forEach((pd, i) => {
+      if (!pd.exists) return;
+      const disponible = (pd.data().stockPorDeposito || {})[r.depositoId] || 0;
+      if (disponible < porProducto[productoIds[i]]) {
+        throw new Error(`No se puede anular: de "${pd.data().nombre}" ingresaron ${porProducto[productoIds[i]]} y en el depósito quedan ${disponible} (el resto ya salió por venta, traslado u otra salida).`);
+      }
+    });
+
+    const ahora = firebase.firestore.FieldValue.serverTimestamp();
+    let siguienteMov = contadorMovDoc.exists ? contadorMovDoc.data().ultimo || 0 : 0;
+    productoDocs.forEach((pd, i) => {
+      if (!pd.exists) return;
+      const pid = productoIds[i];
+      const pdata = pd.data();
+      const stockPorDeposito = { ...(pdata.stockPorDeposito || {}) };
+      stockPorDeposito[r.depositoId] = (stockPorDeposito[r.depositoId] || 0) - porProducto[pid];
+      const stockTotal = Object.values(stockPorDeposito).reduce((a, b) => a + b, 0);
+      const cambios = { stockPorDeposito, stockTotal, actualizadoEn: ahora };
+      const costoNuevo = costoTras[pid];
+      if (typeof costoNuevo === "number" && costoNuevo > 0 && pdata.costoUltimo !== costoNuevo) {
+        cambios.costoUltimo = costoNuevo;
+        Object.assign(cambios, aplicarPreciosAProducto(pdata, costoNuevo, paramsPrecios) || {});
+      }
+      tx.update(productoRefs[i], cambios);
+      siguienteMov += 1;
+      tx.set(db.collection("movimientosStock").doc(), {
+        codigoMovimiento: "M-" + String(siguienteMov).padStart(6, "0"),
+        tipo: "egreso",
+        productoId: pid,
+        depositoOrigenId: r.depositoId,
+        depositoDestinoId: null,
+        cantidad: porProducto[pid],
+        motivo: `Anulación de recepción ${r.codigoRecepcion}`,
+        recepcionId,
+        codigoRecepcion: r.codigoRecepcion,
+        usuarioId,
+        usuarioNombre,
+        fecha: ahora,
+      });
+    });
+    tx.set(contadorMovRef, { ultimo: siguienteMov }, { merge: true });
+
+    // Orden de compra: vuelve a quedar pendiente lo que se había recibido.
+    if (ordenRef && ordenDoc && ordenDoc.exists) {
+      const od = ordenDoc.data();
+      const items = (od.items || []).map((x) => {
+        const devuelto = (r.items || []).filter((it) => it.productoId === x.productoId).reduce((a, it) => a + it.cantidad, 0);
+        return { ...x, cantidadRecibida: Math.max((x.cantidadRecibida || 0) - devuelto, 0) };
+      });
+      const cambiosOrden = { items, actualizadoEn: ahora };
+      if (od.estado === "recibida" || od.estado === "parcial" || od.estado === "pendiente") {
+        cambiosOrden.estado = items.some((x) => (x.cantidadRecibida || 0) > 0) ? "parcial" : "pendiente";
+      }
+      tx.update(ordenRef, cambiosOrden);
+    }
+
+    tx.update(recRef, {
+      estado: "anulada",
+      saldoPendiente: 0,
+      motivoAnulacion: motivo,
+      anuladaPorId: usuarioId,
+      anuladaPorNombre: usuarioNombre,
+      anuladaEn: ahora,
+      actualizadoEn: ahora,
+    });
+  });
+}
+
 function formatoGs(n) {
   return "Gs. " + Math.round(Number(n) || 0).toLocaleString("es-PY");
 }
@@ -2422,8 +2536,10 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
   );
 }
 
-function RecepcionMercaderiaPage({ currentUid, currentUserName }) {
+function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
   const [recepciones, setRecepciones] = useState([]);
+  const [anulando, setAnulando] = useState(null);
+  const puedeAnular = hasActionAccess(role, "compras.anular_recepcion");
   const [loading, setLoading] = useState(true);
   const [creando, setCreando] = useState(false);
   const [verDetalle, setVerDetalle] = useState(null);
@@ -2459,6 +2575,13 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName }) {
     await crearRecepcionMercaderia({ ...datos, usuarioId: currentUid, usuarioNombre: currentUserName });
     showToast("Recepción registrada. El stock ya se actualizó.");
     setCreando(false);
+  };
+
+  const handleAnular = async (motivo) => {
+    await anularRecepcion({ recepcionId: anulando.id, motivo, usuarioId: currentUid, usuarioNombre: currentUserName });
+    setAnulando(null);
+    setVerDetalle(null);
+    showToast("Recepción anulada. El stock fue revertido.");
   };
 
   if (creando) {
@@ -2510,8 +2633,8 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName }) {
                   Todavía no hay recepciones. Cargá primero un proveedor y un depósito, y luego usá "+ Nueva recepción".
                 </td></tr>
               ) : recepciones.map((r) => (
-                <tr key={r.id}>
-                  <td>{r.codigoRecepcion}</td>
+                <tr key={r.id} style={r.estado === "anulada" ? { opacity: 0.6 } : undefined}>
+                  <td>{r.codigoRecepcion}{r.estado === "anulada" ? <span className="status-pill inactive" style={{ marginLeft: 8 }}>Anulada</span> : null}</td>
                   <td>{r.fecha && r.fecha.toDate ? r.fecha.toDate().toLocaleString("es-PY") : "—"}</td>
                   <td>{r.proveedorNombre || "—"}</td>
                   <td>{r.numeroDocumento || "—"}</td>
@@ -2519,8 +2642,13 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName }) {
                   <td>{nombreDeposito(r.depositoId)}</td>
                   <td>{r.totalItems}</td>
                   <td>{formatoGs(r.total)}</td>
-                  <td>{r.condicion === "credito" ? `Crédito (saldo ${formatoGs(r.saldoPendiente)})` : "Contado"}</td>
-                  <td><button className="icon-btn" onClick={() => setVerDetalle(r)}>Ver ítems</button></td>
+                  <td style={{ whiteSpace: "normal", minWidth: 120 }}>{r.estado === "anulada" ? (r.condicion === "credito" ? "Crédito" : "Contado") : r.condicion === "credito" ? `Crédito (saldo ${formatoGs(r.saldoPendiente)})` : "Contado"}</td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="icon-btn" onClick={() => setVerDetalle(r)}>Ver ítems</button>
+                      {puedeAnular && r.estado !== "anulada" ? <button className="icon-btn" onClick={() => setAnulando(r)}>Anular</button> : null}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -2556,12 +2684,28 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName }) {
                 </table>
               </div>
               <p style={{ textAlign: "right", fontWeight: 600 }}>Total: {formatoGs(verDetalle.total)}</p>
+              {verDetalle.estado === "anulada" ? (
+                <p style={{ fontSize: 13, color: "var(--color-danger)", margin: 0 }}>
+                  Anulada por {verDetalle.anuladaPorNombre || "—"}{verDetalle.anuladaEn && verDetalle.anuladaEn.toDate ? ` el ${verDetalle.anuladaEn.toDate().toLocaleString("es-PY")}` : ""}. Motivo: {verDetalle.motivoAnulacion}
+                </p>
+              ) : null}
             </div>
             <div className="modal-footer">
+              {puedeAnular && verDetalle.estado !== "anulada" ? <button type="button" className="btn btn-secondary" onClick={() => setAnulando(verDetalle)}>Anular recepción</button> : null}
               <button type="button" className="btn btn-secondary" onClick={() => setVerDetalle(null)}>Cerrar</button>
             </div>
           </div>
         </div>
+      ) : null}
+
+      {anulando ? (
+        <AnularDocumentoModal
+          titulo={`Anular ${anulando.codigoRecepcion}`}
+          resumen={`${anulando.proveedorNombre || "Proveedor"} · ${formatoGs(anulando.total)} · ${anulando.totalItems} ítem(s)`}
+          aviso="Se saca del depósito la mercadería que ingresó con esta recepción, se restituye el costo anterior de los productos (y sus precios automáticos) y, si venía de una orden de compra, la orden vuelve a quedar pendiente. No se puede anular si la mercadería ya salió del depósito o si la factura a crédito ya tiene pagos."
+          onClose={() => setAnulando(null)}
+          onConfirmar={handleAnular}
+        />
       ) : null}
 
       {toast ? <div className="toast">{toast}</div> : null}
@@ -7751,7 +7895,7 @@ function InformeComprasPage({ empresaNombre, logoDataUrl }) {
     if (!desde || !hasta || desde > hasta) { setRecepciones([]); return; }
     setRecepciones(null); setAviso("");
     db.collection("recepciones").where("fecha", ">=", tsInicio(desde)).where("fecha", "<=", tsFin(hasta)).orderBy("fecha", "desc").limit(5000).get()
-      .then((snap) => setRecepciones(snap.docs.map((d) => ({ id: d.id, ...d.data() }))))
+      .then((snap) => setRecepciones(snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((r) => r.estado !== "anulada")))
       .catch((err) => { console.error(err); setRecepciones([]); setAviso("No se pudieron leer las compras (revisá tus permisos)."); });
   }, [desde, hasta]);
 
@@ -8552,7 +8696,7 @@ function MovimientoDocumentoModal({ movimiento, origen, nombreDeposito, onClose 
       filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.costoUnitario), gs(it.subtotalCosto)]);
       totalTxt = `Total: ${docu.totalUnidades} unidades · ${gs(docu.totalCosto)} al costo`;
     } else if (t === "recepcion") {
-      datos = [["Proveedor", docu.proveedorNombre], ["Factura / documento", docu.numeroDocumento], ["Depósito", nombreDeposito(docu.depositoId)], ["Condición", docu.condicion === "credito" ? "Crédito" : "Contado"], ["Orden de compra", docu.codigoOrdenCompra], ["Observaciones", docu.observaciones], ["Registrado por", docu.usuarioNombre]];
+      datos = [["Estado", docu.estado === "anulada" ? "Anulada" : "Vigente"], ["Proveedor", docu.proveedorNombre], ["Factura / documento", docu.numeroDocumento], ["Depósito", nombreDeposito(docu.depositoId)], ["Condición", docu.condicion === "credito" ? "Crédito" : "Contado"], ["Orden de compra", docu.codigoOrdenCompra], ["Observaciones", docu.observaciones], ["Registrado por", docu.usuarioNombre]];
       columnas = ["Producto", "Cant.", "Costo unit.", "Subtotal"];
       filas = items.map((it) => [it.nombreProducto, it.cantidad, gs(it.costoUnitario), gs(it.subtotal)]);
       totalTxt = `Total: ${gs(docu.total)}`;
@@ -9090,6 +9234,7 @@ const ETIQUETAS_ACCIONES = {
   "stock.cerrar_inventario": "Aprobar y cerrar tomas de inventario (ajusta el stock)",
   "stock.anular_salida": "Anular salidas de mercadería (obsequios y probadores)",
   "compras.aprobar_oc": "Aprobar órdenes de compra",
+  "compras.anular_recepcion": "Anular recepciones de mercadería",
   "pos.descuento": "Aplicar descuentos en el punto de venta",
   "pos.anular_venta": "Anular ventas",
   "pos.devolver": "Registrar devoluciones y notas de crédito",
@@ -9547,7 +9692,7 @@ function PageContent({ moduleKey, pageKey, currentUid, currentUserName, role, em
   }
 
   if (moduleKey === "compras" && pageKey === "recepcion") {
-    return <RecepcionMercaderiaPage currentUid={currentUid} currentUserName={currentUserName} />;
+    return <RecepcionMercaderiaPage currentUid={currentUid} currentUserName={currentUserName} role={role} />;
   }
 
   if (moduleKey === "stock" && pageKey === "salidas") {
