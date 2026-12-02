@@ -3,6 +3,21 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.31.0] — Recepción: filtros e ingreso con o sin IVA
+
+### Agregado
+- Recepción de mercadería: filtros por texto (código, factura, orden, proveedor o producto), proveedor,
+  depósito, pago (contado, crédito, con saldo, pagado), estado (vigentes/anuladas) y rango de fechas,
+  con botón "Limpiar filtros" y el total de las recepciones vigentes que se ven. Ahora se cargan las últimas 400.
+- Nueva recepción: se elige si los costos de la factura se cargan con IVA incluido o sin IVA.
+  Si es sin IVA, el sistema suma el IVA de cada producto (10 %, 5 % o exenta) y muestra el costo con IVA de cada línea,
+  el subtotal sin IVA, el IVA y el total.
+- Siempre se guarda el costo CON IVA: ese costo actualiza el costo del producto y recalcula los precios de venta
+  con la política de precios (cliente final con IVA, revendedores sin IVA). Los precios ajustados a mano se conservan.
+- La recepción guarda el desglose (sin IVA, IVA, total) y lo cargado originalmente; el detalle lo muestra.
+- Con una orden de compra el ingreso es con IVA (los costos de la orden ya lo incluyen).
+- Solo cambia app.js y firebase-config.js; no cambia firestore.rules.
+
 ## [0.30.0] — IVA discriminado en ventas a revendedores
 
 ### Agregado

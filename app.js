@@ -2119,8 +2119,14 @@ function RemisionForm({ depositos, onCancel, onCrear }) {
 /* una Orden de compra sin cambiar el modelo de datos.                  */
 /* ------------------------------------------------------------------ */
 
+/** Costo unitario con IVA de una línea de recepción. Si el costo se cargó sin IVA, se le suma el IVA del producto (10, 5 o exenta). */
+function costoConIvaRecepcion(costo, tasaIva, sinIva) {
+  const c = Number(costo) || 0;
+  return sinIva ? Math.round(c * (1 + (Number(tasaIva) || 0) / 100)) : c;
+}
+
 async function crearRecepcionMercaderia({
-  proveedorId, depositoId, numeroDocumento, observaciones, items, ordenCompraId, condicion, fechaVencimiento, usuarioId, usuarioNombre,
+  proveedorId, depositoId, numeroDocumento, observaciones, items, ordenCompraId, condicion, fechaVencimiento, usuarioId, usuarioNombre, costosSinIva,
 }) {
   const contadorRecRef = db.collection("contadores").doc("recepciones");
   const contadorMovRef = db.collection("contadores").doc("movimientosStock");
@@ -2167,11 +2173,16 @@ async function crearRecepcionMercaderia({
 
     const itemsGuardados = [];
     let total = 0;
+    let totalSinIva = 0;
 
     items.forEach((it, idx) => {
       const doc = productoDocs[idx];
       if (!doc.exists) throw new Error("Uno de los productos ya no existe.");
       const nombreProducto = doc.data().nombre;
+      // v0.31.0: el sistema guarda siempre el costo CON IVA; si se cargó sin IVA, se convierte con la tasa del producto.
+      const tasaIva = tasaIvaDe(doc.data());
+      const costoIngresado = it.costoUnitario;
+      it = { ...it, costoUnitario: costoConIvaRecepcion(costoIngresado, tasaIva, costosSinIva) };
       const stockPorDeposito = { ...(doc.data().stockPorDeposito || {}) };
       stockPorDeposito[depositoId] = (stockPorDeposito[depositoId] || 0) + it.cantidad;
       const stockTotal = Object.values(stockPorDeposito).reduce((a, b) => a + b, 0);
@@ -2203,9 +2214,11 @@ async function crearRecepcionMercaderia({
 
       const subtotal = it.cantidad * it.costoUnitario;
       total += subtotal;
+      totalSinIva += costosSinIva ? Math.round(it.cantidad * costoIngresado) : Math.round(subtotal / (1 + tasaIva / 100));
       itemsGuardados.push({
         productoId: it.productoId, nombreProducto,
         cantidad: it.cantidad, costoUnitario: it.costoUnitario, subtotal,
+        costoIngresado, tasaIva,
       });
     });
 
@@ -2234,6 +2247,9 @@ async function crearRecepcionMercaderia({
       observaciones: observaciones || null,
       items: itemsGuardados,
       totalItems: itemsGuardados.length,
+      costosSinIva: !!costosSinIva,
+      totalSinIva,
+      totalIva: total - totalSinIva,
       total,
       usuarioId,
       usuarioNombre,
@@ -2369,6 +2385,7 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
   const [fechaVencimiento, setFechaVencimiento] = useState("");
   const [observaciones, setObservaciones] = useState("");
   const [items, setItems] = useState([{ productoId: "", cantidad: "", costoUnitario: "" }]);
+  const [costosSinIva, setCostosSinIva] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -2379,7 +2396,18 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
   const agregarItem = () => setItems((arr) => [...arr, { productoId: "", cantidad: "", costoUnitario: "" }]);
   const quitarItem = (i) => setItems((arr) => arr.filter((_, idx) => idx !== i));
 
-  const totalForm = items.reduce((acc, it) => acc + (Number(it.cantidad) || 0) * (Number(it.costoUnitario) || 0), 0);
+  // Cada línea: costo cargado, tasa de IVA del producto y costo con IVA (el que usa el sistema).
+  const lineas = items.map((it) => {
+    const p = productos.find((x) => x.id === it.productoId);
+    const tasa = p ? tasaIvaDe(p) : 10;
+    const cant = Number(it.cantidad) || 0;
+    const conIva = costoConIvaRecepcion(it.costoUnitario, tasa, costosSinIva);
+    const subCon = cant * conIva;
+    const subSin = costosSinIva ? Math.round(cant * (Number(it.costoUnitario) || 0)) : Math.round(subCon / (1 + tasa / 100));
+    return { tasa, conIva, subCon, subSin, hayProducto: !!p };
+  });
+  const totalForm = lineas.reduce((a, l) => a + l.subCon, 0);
+  const totalSinIvaForm = lineas.reduce((a, l) => a + l.subSin, 0);
 
   const ordenesAbiertas = (ordenes || []).filter(
     (o) => (o.estado === "pendiente" || o.estado === "parcial") && (!proveedorId || o.proveedorId === proveedorId)
@@ -2393,6 +2421,7 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
     if (!o) return;
     setProveedorId(o.proveedorId);
     setDepositoId(o.depositoId);
+    setCostosSinIva(false); // los costos de la orden ya incluyen IVA
     const pendientes = (o.items || [])
       .map((it) => ({
         productoId: it.productoId,
@@ -2429,7 +2458,7 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
       await onCrear({
         proveedorId, depositoId, numeroDocumento, observaciones,
         ordenCompraId: ordenCompraId || null,
-        condicion, fechaVencimiento,
+        condicion, fechaVencimiento, costosSinIva,
         items: itemsValidos.map((it) => ({
           productoId: it.productoId,
           cantidad: Number(it.cantidad),
@@ -2508,6 +2537,18 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
         <div className="card">
           <div className="card-header"><h3>Productos recibidos</h3></div>
           <div className="card-body">
+            <div className="field" style={{ maxWidth: 360 }}>
+              <label>Los costos de la factura se cargan…</label>
+              <select value={costosSinIva ? "sin" : "con"} disabled={!!ordenCompraId} onChange={(e) => setCostosSinIva(e.target.value === "sin")}>
+                <option value="con">Con IVA incluido</option>
+                <option value="sin">Sin IVA (se le suma el IVA de cada producto)</option>
+              </select>
+              <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>
+                {ordenCompraId
+                  ? "Los costos de la orden de compra ya incluyen IVA."
+                  : "El sistema guarda siempre el costo con IVA y con ese costo calcula los precios de venta según la política de precios."}
+              </p>
+            </div>
             {items.map((it, i) => (
               <div key={i} className="recepcion-item">
                 <div style={{ flex: 1, minWidth: 220 }}>
@@ -2522,11 +2563,16 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
                   value={it.cantidad} onChange={(e) => cambiarItem(i, "cantidad", e.target.value)}
                 />
                 <input
-                  type="number" min="0" step="1" placeholder="Costo unit. (Gs.)" style={{ width: 150 }}
+                  type="number" min="0" step="1" placeholder={costosSinIva ? "Costo sin IVA (Gs.)" : "Costo con IVA (Gs.)"} style={{ width: 185 }}
                   value={it.costoUnitario} onChange={(e) => cambiarItem(i, "costoUnitario", e.target.value)}
                 />
-                <span style={{ width: 130, textAlign: "right", fontSize: 13 }}>
-                  {formatoGs((Number(it.cantidad) || 0) * (Number(it.costoUnitario) || 0))}
+                <span style={{ width: 150, textAlign: "right", fontSize: 13 }}>
+                  {formatoGs(lineas[i].subCon)}
+                  {costosSinIva && it.productoId && it.costoUnitario !== "" ? (
+                    <small style={{ display: "block", color: "var(--color-text-soft)" }}>
+                      c/IVA {formatoGs(lineas[i].conIva)} · {lineas[i].tasa === 0 ? "exenta" : "IVA " + lineas[i].tasa + " %"}
+                    </small>
+                  ) : null}
                 </span>
                 <button type="button" className="icon-btn" onClick={() => quitarItem(i)} disabled={items.length === 1}>
                   Quitar
@@ -2542,9 +2588,11 @@ function RecepcionForm({ proveedores, depositos, ordenes, onCancel, onCrear }) {
                 + Agregar producto
               </button>
             )}
-            <p style={{ textAlign: "right", fontWeight: 600, marginTop: 16, marginBottom: 0 }}>
-              Total: {formatoGs(totalForm)}
-            </p>
+            <div style={{ textAlign: "right", marginTop: 16 }}>
+              <div style={{ fontSize: 13, color: "var(--color-text-soft)" }}>Subtotal sin IVA: {formatoGs(totalSinIvaForm)}</div>
+              <div style={{ fontSize: 13, color: "var(--color-text-soft)" }}>IVA: {formatoGs(totalForm - totalSinIvaForm)}</div>
+              <div style={{ fontWeight: 600 }}>Total con IVA: {formatoGs(totalForm)}</div>
+            </div>
           </div>
         </div>
 
@@ -2567,6 +2615,14 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
   const [creando, setCreando] = useState(false);
   const [verDetalle, setVerDetalle] = useState(null);
   const [toast, setToast] = useState("");
+  // Filtros (v0.31.0)
+  const [fBusca, setFBusca] = useState("");
+  const [fProveedor, setFProveedor] = useState("");
+  const [fDeposito, setFDeposito] = useState("");
+  const [fPago, setFPago] = useState("");
+  const [fEstado, setFEstado] = useState("");
+  const [fDesde, setFDesde] = useState("");
+  const [fHasta, setFHasta] = useState("");
 
   const proveedores = useColeccionSimple("proveedores");
   const depositos = useColeccionSimple("depositos");
@@ -2581,7 +2637,7 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
   }, []);
 
   useEffect(() => {
-    const unsub = db.collection("recepciones").orderBy("fecha", "desc").limit(100).onSnapshot(
+    const unsub = db.collection("recepciones").orderBy("fecha", "desc").limit(400).onSnapshot(
       (snap) => {
         setRecepciones(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
         setLoading(false);
@@ -2593,6 +2649,35 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(""), 3000); };
   const nombreDeposito = (id) => (depositos.find((d) => d.id === id) || {}).nombre || "—";
+
+  const hayFiltros = !!(fBusca || fProveedor || fDeposito || fPago || fEstado || fDesde || fHasta);
+  const limpiarFiltros = () => { setFBusca(""); setFProveedor(""); setFDeposito(""); setFPago(""); setFEstado(""); setFDesde(""); setFHasta(""); };
+  const visibles = recepciones.filter((r) => {
+    if (fProveedor && r.proveedorId !== fProveedor) return false;
+    if (fDeposito && r.depositoId !== fDeposito) return false;
+    const anulada = r.estado === "anulada";
+    if (fEstado === "vigente" && anulada) return false;
+    if (fEstado === "anulada" && !anulada) return false;
+    if (fPago === "contado" && r.condicion === "credito") return false;
+    if (fPago === "credito" && r.condicion !== "credito") return false;
+    if (fPago === "pendiente" && !(r.condicion === "credito" && !anulada && (r.saldoPendiente || 0) > 0)) return false;
+    if (fPago === "pagada" && !(r.condicion === "credito" && !anulada && (r.saldoPendiente || 0) === 0)) return false;
+    if (fDesde || fHasta) {
+      const f = r.fecha && r.fecha.toDate ? r.fecha.toDate() : null;
+      if (!f) return false;
+      const dia = isoLocal(f);
+      if (fDesde && dia < fDesde) return false;
+      if (fHasta && dia > fHasta) return false;
+    }
+    if (fBusca) {
+      const q = fBusca.trim().toLowerCase();
+      const texto = [r.codigoRecepcion, r.numeroDocumento, r.codigoOrdenCompra, r.proveedorNombre, r.observaciones]
+        .concat((r.items || []).map((it) => it.nombreProducto)).filter(Boolean).join(" ").toLowerCase();
+      if (!texto.includes(q)) return false;
+    }
+    return true;
+  });
+  const totalVisible = visibles.filter((r) => r.estado !== "anulada").reduce((a, r) => a + (r.total || 0), 0);
 
   const handleCrear = async (datos) => {
     await crearRecepcionMercaderia({ ...datos, usuarioId: currentUid, usuarioNombre: currentUserName });
@@ -2632,6 +2717,50 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
       </div>
 
       <div className="card">
+        <div className="card-body" style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}>
+          <div className="field" style={{ marginBottom: 0, flex: "2 1 220px" }}>
+            <label>Buscar</label>
+            <input value={fBusca} onChange={(e) => setFBusca(e.target.value)} placeholder="Código, factura, orden, proveedor o producto" />
+          </div>
+          <div className="field" style={{ marginBottom: 0, flex: "1 1 170px" }}>
+            <label>Proveedor</label>
+            <select value={fProveedor} onChange={(e) => setFProveedor(e.target.value)}>
+              <option value="">Todos</option>
+              {proveedores.map((p) => <option key={p.id} value={p.id}>{p.nombre}</option>)}
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0, flex: "1 1 150px" }}>
+            <label>Depósito</label>
+            <select value={fDeposito} onChange={(e) => setFDeposito(e.target.value)}>
+              <option value="">Todos</option>
+              {depositos.map((d) => <option key={d.id} value={d.id}>{d.nombre}</option>)}
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Pago</label>
+            <select value={fPago} onChange={(e) => setFPago(e.target.value)}>
+              <option value="">Todos</option>
+              <option value="contado">Contado</option>
+              <option value="credito">Crédito (todas)</option>
+              <option value="pendiente">Crédito con saldo</option>
+              <option value="pagada">Crédito pagado</option>
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Estado</label>
+            <select value={fEstado} onChange={(e) => setFEstado(e.target.value)}>
+              <option value="">Todas</option>
+              <option value="vigente">Vigentes</option>
+              <option value="anulada">Anuladas</option>
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}><label>Desde</label><input type="date" value={fDesde} onChange={(e) => setFDesde(e.target.value)} /></div>
+          <div className="field" style={{ marginBottom: 0 }}><label>Hasta</label><input type="date" value={fHasta} onChange={(e) => setFHasta(e.target.value)} /></div>
+          {hayFiltros ? <button type="button" className="btn btn-secondary" style={{ width: "auto" }} onClick={limpiarFiltros}>Limpiar filtros</button> : null}
+        </div>
+        <div style={{ padding: "0 20px 12px", fontSize: 12.5, color: "var(--color-text-soft)" }}>
+          {visibles.length} de {recepciones.length} recepciones · Total de las vigentes: {formatoGs(totalVisible)}
+        </div>
         <div className="table-scroll">
           <table className="data-table">
             <thead>
@@ -2655,7 +2784,9 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
                 <tr><td colSpan={10} style={{ color: "var(--color-text-soft)" }}>
                   Todavía no hay recepciones. Cargá primero un proveedor y un depósito, y luego usá "+ Nueva recepción".
                 </td></tr>
-              ) : recepciones.map((r) => (
+              ) : visibles.length === 0 ? (
+                <tr><td colSpan={10} style={{ color: "var(--color-text-soft)" }}>No hay recepciones con estos filtros.</td></tr>
+              ) : visibles.map((r) => (
                 <tr key={r.id} style={r.estado === "anulada" ? { opacity: 0.6 } : undefined}>
                   <td>{r.codigoRecepcion}{r.estado === "anulada" ? <span className="status-pill inactive" style={{ marginLeft: 8 }}>Anulada</span> : null}</td>
                   <td>{r.fecha && r.fecha.toDate ? r.fecha.toDate().toLocaleString("es-PY") : "—"}</td>
@@ -2693,20 +2824,31 @@ function RecepcionMercaderiaPage({ currentUid, currentUserName, role }) {
               </p>
               <div className="table-scroll">
                 <table className="data-table">
-                  <thead><tr><th>Producto</th><th>Cant.</th><th>Costo unit.</th><th>Subtotal</th></tr></thead>
+                  <thead><tr><th>Producto</th><th>Cant.</th><th>Costo unit. (con IVA)</th><th>Subtotal</th></tr></thead>
                   <tbody>
                     {(verDetalle.items || []).map((it, i) => (
                       <tr key={i}>
                         <td>{it.nombreProducto}</td>
                         <td>{it.cantidad}</td>
-                        <td>{formatoGs(it.costoUnitario)}</td>
+                        <td>{formatoGs(it.costoUnitario)}{it.costoIngresado != null && verDetalle.costosSinIva ? <small style={{ display: "block", color: "var(--color-text-soft)" }}>cargado {formatoGs(it.costoIngresado)} sin IVA</small> : null}</td>
                         <td>{formatoGs(it.subtotal)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <p style={{ textAlign: "right", fontWeight: 600 }}>Total: {formatoGs(verDetalle.total)}</p>
+              {verDetalle.totalSinIva != null ? (
+                <div style={{ textAlign: "right", fontSize: 13, color: "var(--color-text-soft)" }}>
+                  <div>Subtotal sin IVA: {formatoGs(verDetalle.totalSinIva)}</div>
+                  <div>IVA: {formatoGs(verDetalle.totalIva)}</div>
+                </div>
+              ) : null}
+              <p style={{ textAlign: "right", fontWeight: 600 }}>Total{verDetalle.totalSinIva != null ? " con IVA" : ""}: {formatoGs(verDetalle.total)}</p>
+              {verDetalle.costosSinIva ? (
+                <p style={{ fontSize: 12.5, color: "var(--color-text-soft)", margin: "0 0 8px" }}>
+                  Los costos se cargaron sin IVA; el sistema les sumó el IVA de cada producto.
+                </p>
+              ) : null}
               {verDetalle.estado === "anulada" ? (
                 <p style={{ fontSize: 13, color: "var(--color-danger)", margin: 0 }}>
                   Anulada por {verDetalle.anuladaPorNombre || "—"}{verDetalle.anuladaEn && verDetalle.anuladaEn.toDate ? ` el ${verDetalle.anuladaEn.toDate().toLocaleString("es-PY")}` : ""}. Motivo: {verDetalle.motivoAnulacion}
