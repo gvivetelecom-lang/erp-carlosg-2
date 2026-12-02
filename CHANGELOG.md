@@ -3,6 +3,24 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.28.0] — Rediseño visual con la paleta del logo
+
+### Cambiado (solo apariencia; la lógica no se toca)
+- Paleta tomada del logo de L'acour de France: verde noche (#023232) y
+  oro (#BDA270). Botones y acentos en verde profundo; el oro se reserva
+  para el elemento activo del menú, el foco del teclado y detalles.
+- Tipografía: Jost (geométrica, como el logotipo) para títulos y cifras;
+  Inter para los datos, con números tabulares en tablas e indicadores.
+- Jerarquía y espaciado: títulos de página más grandes, más aire en
+  tarjetas, tablas, ventanas y formularios; tarjetas con esquinas
+  redondeadas y sombras suaves.
+- Microinteracciones: botones que se elevan y se hunden al presionar,
+  tarjetas de módulo con elevación, filas de tabla con resaltado, campos
+  con halo dorado al enfocarse, ventanas y avisos con entrada suave y menú
+  lateral con indicador dorado.
+- Se respeta la preferencia del sistema de reducir animaciones.
+- Cambian styles.css e index.html (fuente Jost); no cambia firestore.rules.
+
 ## [0.27.2] — Botones siempre visibles en las tablas
 
 ### Corregido
