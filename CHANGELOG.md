@@ -3,6 +3,18 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.30.0] — IVA discriminado en ventas a revendedores
+
+### Agregado
+- Punto de venta: cuando el cliente es revendedor (minorista o mayorista) se avisa que el precio es
+  sin IVA y que el total no incluye IVA; cada línea lo indica.
+- Las ventas guardan por ítem si el precio es sin IVA. En la liquidación, esos ítems no generan IVA:
+  aparecen aparte como "Sin IVA (revendedor)".
+- Ticket, detalle de la venta y comprobante A4 muestran el monto sin IVA (el comprobante A4 agrega la columna
+  "Sin IVA" solo cuando la venta tiene ítems de revendedor). La nota de crédito de una venta así también lo indica.
+- Las ventas anteriores no cambian (siguen calculadas con IVA incluido).
+- Solo cambia app.js y firebase-config.js; no cambia firestore.rules.
+
 ## [0.29.0] — Revendedores sin IVA
 
 ### Cambiado

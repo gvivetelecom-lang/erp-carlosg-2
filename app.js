@@ -3110,7 +3110,7 @@ function tasaIvaDe(producto) {
 }
 
 /**
- * Liquidación del IVA de una venta. Los precios ya incluyen IVA.
+ * Liquidación del IVA de una venta. Los precios del cliente final ya incluyen IVA; los ítems con `sinIva` (revendedores) no.
  * El descuento se reparte proporcionalmente entre los ítems y el IVA se
  * calcula sobre el neto de cada tasa (10% -> neto/11, 5% -> neto/21).
  */
@@ -3119,11 +3119,13 @@ function calcularLiquidacionIva(items, descuento) {
   const desc = Math.min(Math.max(Math.round(Number(descuento) || 0), 0), subtotal);
   let repartido = 0;
   const netoPorTasa = { 0: 0, 5: 0, 10: 0 };
+  let sinIva = 0; // v0.29.1: ítems a precio de revendedor (el precio no incluye IVA)
   items.forEach((it, i) => {
     const tasa = it.ivaTasa === 0 || it.ivaTasa === 5 ? it.ivaTasa : 10;
     const parte = i === items.length - 1 ? desc - repartido : Math.floor(subtotal ? (desc * it.subtotal) / subtotal : 0);
     repartido += parte;
-    netoPorTasa[tasa] += (it.subtotal || 0) - parte;
+    if (it.sinIva) sinIva += (it.subtotal || 0) - parte;
+    else netoPorTasa[tasa] += (it.subtotal || 0) - parte;
   });
   const iva10 = Math.round(netoPorTasa[10] / 11);
   const iva5 = Math.round(netoPorTasa[5] / 21);
@@ -3133,6 +3135,7 @@ function calcularLiquidacionIva(items, descuento) {
     iva5,
     gravada10: netoPorTasa[10] - iva10,
     iva10,
+    sinIva,
     totalIva: iva5 + iva10,
   };
 }
@@ -3207,6 +3210,7 @@ async function registrarVenta({
         tipoPrecio,
         subtotal: sub,
         ivaTasa: tasaIvaDe(p),
+        sinIva: tipoPrecio !== "final", // v0.29.1: precio de revendedor, sin IVA
       });
       updates.push({ ref: productoRefs[idx], stockPorDeposito, stockTotal, productoId: it.productoId, cantidad: it.cantidad });
     });
@@ -3356,6 +3360,7 @@ async function generarTicketPDF({ venta, empresaNombre, logoDataUrl, nombreDepos
     if (liq.exenta > 0) partes.push(`Exentas: ${liq.exenta.toLocaleString("es-PY")}`);
     if (liq.iva5 > 0 || liq.gravada5 > 0) partes.push(`IVA 5%: ${liq.iva5.toLocaleString("es-PY")}`);
     if (liq.iva10 > 0 || liq.gravada10 > 0) partes.push(`IVA 10%: ${liq.iva10.toLocaleString("es-PY")}`);
+    if (liq.sinIva > 0) partes.push(`Precio sin IVA (revendedor): ${liq.sinIva.toLocaleString("es-PY")}`);
     if (partes.length) { doc.text(partes.join("  ·  "), margen, y); y += 4; }
     y += 1;
   }
@@ -3538,6 +3543,7 @@ async function generarComprobanteA4PDF({ venta, nombreDeposito }) {
   if (nombreDeposito) lineaDer("Depósito:", nombreDeposito);
 
   // --- Detalle
+  const hayRevendedor = (venta.items || []).some((it) => it.sinIva);
   const columnas = [
     [
       { content: "Código", rowSpan: 2 },
@@ -3545,24 +3551,25 @@ async function generarComprobanteA4PDF({ venta, nombreDeposito }) {
       { content: "Unidad de medida", rowSpan: 2 },
       { content: "Cantidad", rowSpan: 2 },
       { content: "Precio Unitario", rowSpan: 2 },
-      { content: "Valor de Venta", colSpan: 3 },
+      { content: "Valor de Venta", colSpan: hayRevendedor ? 4 : 3 },
     ],
-    ["Exentas", "5%", "10%"],
+    hayRevendedor ? ["Exentas", "5%", "10%", "Sin IVA"] : ["Exentas", "5%", "10%"],
   ];
   const tasaDe = (it) => (it.ivaTasa === 0 || it.ivaTasa === 5 ? it.ivaTasa : 10);
-  const colsTasa = { 0: 0, 5: 0, 10: 0 };
+  const colsTasa = { 0: 0, 5: 0, 10: 0, sin: 0 };
   const filas = (venta.items || []).map((it) => {
     const t = tasaDe(it);
-    colsTasa[t] += it.subtotal || 0;
+    if (it.sinIva) colsTasa.sin += it.subtotal || 0; else colsTasa[t] += it.subtotal || 0;
     return [
       it.codigoInterno || "",
       it.nombreProducto || "",
       "UNI",
       nf(it.cantidad),
       nf(it.precioUnitario),
-      t === 0 ? nf(it.subtotal) : "0",
-      t === 5 ? nf(it.subtotal) : "0",
-      t === 10 ? nf(it.subtotal) : "0",
+      !it.sinIva && t === 0 ? nf(it.subtotal) : "0",
+      !it.sinIva && t === 5 ? nf(it.subtotal) : "0",
+      !it.sinIva && t === 10 ? nf(it.subtotal) : "0",
+      ...(hayRevendedor ? [it.sinIva ? nf(it.subtotal) : "0"] : []),
     ];
   });
   const liq = venta.liquidacionIva || calcularLiquidacionIva(venta.items || [], venta.descuento);
@@ -3583,6 +3590,7 @@ async function generarComprobanteA4PDF({ venta, nombreDeposito }) {
       5: { cellWidth: 21, halign: "right" },
       6: { cellWidth: 21, halign: "right" },
       7: { cellWidth: 21, halign: "right" },
+      ...(hayRevendedor ? { 8: { cellWidth: 21, halign: "right" } } : {}),
     },
   });
 
@@ -3639,7 +3647,7 @@ async function generarComprobanteA4PDF({ venta, nombreDeposito }) {
   doc.setFont(undefined, "bold");
   doc.text("SUBTOTAL (valor de venta):", L + 3, yIva + 4);
   doc.setFont(undefined, "normal");
-  doc.text(`Exentas ${nf(colsTasa[0])}   ·   5% ${nf(colsTasa[5])}   ·   10% ${nf(colsTasa[10])}`, L + 50, yIva + 4);
+  doc.text(`Exentas ${nf(colsTasa[0])}   ·   5% ${nf(colsTasa[5])}   ·   10% ${nf(colsTasa[10])}` + (hayRevendedor ? `   ·   Sin IVA ${nf(colsTasa.sin)}` : ""), L + 50, yIva + 4);
   doc.setFont(undefined, "bold");
   doc.text("LIQUIDACIÓN DEL IVA:", L + 3, yIva + 7.8);
   doc.setFont(undefined, "normal");
@@ -3887,7 +3895,7 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
               </div>
               {tipoCliente !== "final" ? (
                 <div style={{ fontSize: 12.5, margin: "8px 0", color: "var(--color-accent)", fontWeight: 600 }}>
-                  Precios de {TIPOS_CLIENTE[tipoCliente]}
+                  Precios de {TIPOS_CLIENTE[tipoCliente]} · sin IVA (no se les agrega IVA)
                 </div>
               ) : null}
               {avisoCantidad ? (
@@ -3911,7 +3919,7 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
                       <td>
                         {l.p ? l.p.nombre : "(producto eliminado)"}
                         <div style={{ fontSize: 11.5, color: "var(--color-text-soft)" }}>
-                          Stock: {stockEn(l.p)}{l.tipoPrecio && l.tipoPrecio !== "final" ? ` · precio ${(TIPOS_CLIENTE[l.tipoPrecio] || "").toLowerCase()}` : ""}
+                          Stock: {stockEn(l.p)}{l.tipoPrecio && l.tipoPrecio !== "final" ? ` · precio ${(TIPOS_CLIENTE[l.tipoPrecio] || "").toLowerCase()}, sin IVA` : ""}
                         </div>
                       </td>
                       <td>
@@ -3937,6 +3945,11 @@ function PuntoVentaPage({ currentUid, currentUserName, role, empresaNombre, logo
                 <div className="field" style={{ margin: "8px 0" }}>
                   <label>Descuento (Gs.)</label>
                   <input type="number" min="0" step="1" value={descuento} onChange={(e) => setDescuento(e.target.value)} />
+                </div>
+              ) : null}
+              {tipoCliente !== "final" ? (
+                <div style={{ fontSize: 12, color: "var(--color-text-soft)", textAlign: "right", margin: "0 0 4px" }}>
+                  Precio sin IVA: el total no incluye IVA
                 </div>
               ) : null}
               <div className="pos-total"><span>TOTAL</span><strong>{formatoGs(total)}</strong></div>
@@ -4197,7 +4210,7 @@ function VentasPage({ empresaNombre, logoDataUrl, role, currentUid, currentUserN
                   <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Subtotal</th></tr></thead>
                   <tbody>
                     {(verDetalle.items || []).map((it, i) => (
-                      <tr key={i}><td>{it.nombreProducto}</td><td>{it.cantidad}</td><td>{formatoGs(it.precioUnitario)}</td><td>{formatoGs(it.subtotal)}</td></tr>
+                      <tr key={i}><td>{it.nombreProducto}</td><td>{it.cantidad}</td><td>{formatoGs(it.precioUnitario)}{it.sinIva ? <small style={{ color: "var(--color-text-soft)" }}> sin IVA</small> : null}</td><td>{formatoGs(it.subtotal)}</td></tr>
                     ))}
                   </tbody>
                 </table>
@@ -4207,7 +4220,7 @@ function VentasPage({ empresaNombre, logoDataUrl, role, currentUid, currentUserN
                 const liq = verDetalle.liquidacionIva || calcularLiquidacionIva(verDetalle.items || [], verDetalle.descuento);
                 return (
                   <p style={{ textAlign: "right", fontSize: 12, color: "var(--color-text-soft)", margin: "4px 0 0" }}>
-                    IVA 10%: {formatoGs(liq.iva10)} · IVA 5%: {formatoGs(liq.iva5)} · Exentas: {formatoGs(liq.exenta)}
+                    IVA 10%: {formatoGs(liq.iva10)} · IVA 5%: {formatoGs(liq.iva5)} · Exentas: {formatoGs(liq.exenta)}{liq.sinIva > 0 ? ` · Sin IVA (revendedor): ${formatoGs(liq.sinIva)}` : ""}
                   </p>
                 );
               })()}
@@ -6503,7 +6516,7 @@ async function generarNotaCreditoPDF({ dev, nombreDeposito }) {
   if (yC + altoCierre > PIE_Y) { doc.addPage(); yC = 20; }
   doc.setFontSize(8);
   doc.setFont(undefined, "normal");
-  doc.text(`IVA incluido — Exenta: ${nf(li.exenta)} · Gravada 5%: ${nf(li.gravada5)} (IVA ${nf(li.iva5)}) · Gravada 10%: ${nf(li.gravada10)} (IVA ${nf(li.iva10)}) · Total IVA: ${nf(li.totalIva)}`, L, yC);
+  doc.text(`IVA incluido — Exenta: ${nf(li.exenta)} · Gravada 5%: ${nf(li.gravada5)} (IVA ${nf(li.iva5)}) · Gravada 10%: ${nf(li.gravada10)} (IVA ${nf(li.iva10)}) · Total IVA: ${nf(li.totalIva)}${li.sinIva > 0 ? ` · Sin IVA (revendedor): ${nf(li.sinIva)}` : ""}`, L, yC);
   yC += 5;
   if (dev.observaciones) {
     const xo = L + wEtq("Observaciones:");
