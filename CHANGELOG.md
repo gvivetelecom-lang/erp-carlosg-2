@@ -3,6 +3,20 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.29.0] — Revendedores sin IVA
+
+### Cambiado
+- Política de precios: el IVA se agrega solo al precio del cliente final. Los revendedores
+  (minorista y mayorista) pagan sin IVA: al costo de compra se le descuenta el IVA del producto
+  (10 %, 5 % o exenta) y luego se aplican solo los gastos fijos y el margen estipulado.
+- Cliente final: sin cambios (costo con IVA + gastos fijos + margen).
+- El ejemplo del cálculo muestra el costo a usar por tipo de cliente y permite elegir la tasa de IVA.
+- En el producto, el precio de revendedores se rotula "sin IVA" y el margen efectivo de un precio
+  ajustado a mano se calcula sobre la base correcta.
+- Después de subir esta versión: Seguridad → Política de precios → "Guardar y recalcular todos los precios".
+  Los precios ajustados a mano se conservan.
+- Solo cambia app.js y firebase-config.js; no cambia firestore.rules.
+
 ## [0.28.1] — Las tablas entran en pantalla
 
 ### Corregido

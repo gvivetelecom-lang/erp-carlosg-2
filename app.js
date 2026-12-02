@@ -822,21 +822,31 @@ function useParametrosPrecios() {
   return { params, cargado };
 }
 
-/** Precios automáticos (con IVA, redondeados a Gs. enteros) a partir del costo de compra, que ya incluye el IVA. */
+/** Costo sobre el que se calcula cada tipo de cliente (v0.29.0): el cliente final parte del costo con IVA
+ *  (su precio lleva IVA); los revendedores parten del costo sin IVA (solo gastos fijos + su margen). */
+function costoBasePrecio(clave, costo, tasaIva) {
+  const c = Number(costo);
+  if (clave === "final") return c;
+  return c / (1 + (Number(tasaIva) || 0) / 100);
+}
+
+/** Precios automáticos (redondeados a Gs. enteros) a partir del costo de compra, que ya incluye el IVA.
+ *  Cliente final: con IVA. Revendedores: sin IVA. */
 function calcularPreciosAuto(costo, tasaIva, params) {
   const c = Number(costo);
   if (!(c > 0)) return null;
-  const base = c * (1 + params.gastosFijosPct / 100);
   const out = {};
-  CLAVES_PRECIO.forEach((k) => { out[k] = Math.round(base * (1 + params.margenes[k] / 100)); });
+  CLAVES_PRECIO.forEach((k) => {
+    out[k] = Math.round(costoBasePrecio(k, c, tasaIva) * (1 + params.gastosFijosPct / 100) * (1 + params.margenes[k] / 100));
+  });
   return out;
 }
 
-/** Margen (%) que tiene en realidad un precio, sobre costo (con IVA) + gastos fijos. */
-function margenEfectivo(precio, costo, tasaIva, params) {
+/** Margen (%) que tiene en realidad un precio, sobre su costo base (con IVA para el cliente final, sin IVA para revendedores) + gastos fijos. */
+function margenEfectivo(precio, costo, tasaIva, params, clave) {
   const c = Number(costo);
   if (!(c > 0) || !(Number(precio) > 0)) return null;
-  const base = c * (1 + params.gastosFijosPct / 100);
+  const base = costoBasePrecio(clave || "final", c, tasaIva) * (1 + params.gastosFijosPct / 100);
   return (Number(precio) / base - 1) * 100;
 }
 
@@ -895,6 +905,7 @@ function PreciosConfigPage() {
   const [toast, setToast] = useState("");
   const [error, setError] = useState("");
   const [ejemploCosto, setEjemploCosto] = useState("100000");
+  const [ejemploIva, setEjemploIva] = useState(10);
 
   useEffect(() => {
     if (cargado && !form) {
@@ -939,15 +950,16 @@ function PreciosConfigPage() {
 
   const p = aParams();
   const costoEj = Number(ejemploCosto) || 0;
-  const conGastos = costoEj * (1 + p.gastosFijosPct / 100);
-  const ejemplo = calcularPreciosAuto(costoEj, 10, p);
+  const ejemplo = calcularPreciosAuto(costoEj, ejemploIva, p);
+  const baseEj = (k) => costoBasePrecio(k, costoEj, ejemploIva);
+  const conGastosEj = (k) => baseEj(k) * (1 + p.gastosFijosPct / 100);
 
   return (
     <div>
       <div className="page-header">
         <div>
           <h1>Política de precios</h1>
-          <p>Los precios de venta se calculan solos: costo de compra (IVA incluido) + gastos fijos + margen según el tipo de cliente. Podés ajustar a mano un precio en el producto para evitar números "feos".</p>
+          <p>Los precios de venta se calculan solos: costo de compra (IVA incluido) + gastos fijos + margen según el tipo de cliente. El cliente final paga con IVA; los revendedores pagan sin IVA. Podés ajustar a mano un precio en el producto para evitar números "feos".</p>
         </div>
       </div>
       {error ? <div className="form-error">{error}</div> : null}
@@ -988,17 +1000,28 @@ function PreciosConfigPage() {
       <div className="card">
         <div className="card-header"><h3>Ejemplo del cálculo</h3></div>
         <div className="card-body">
-          <div className="field" style={{ maxWidth: 240 }}>
-            <label>Costo de ejemplo, con IVA incluido (Gs.)</label>
-            <input type="number" min="0" value={ejemploCosto} onChange={(e) => setEjemploCosto(e.target.value)} />
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+            <div className="field" style={{ maxWidth: 240 }}>
+              <label>Costo de ejemplo, con IVA incluido (Gs.)</label>
+              <input type="number" min="0" value={ejemploCosto} onChange={(e) => setEjemploCosto(e.target.value)} />
+            </div>
+            <div className="field" style={{ maxWidth: 160 }}>
+              <label>IVA del producto</label>
+              <select value={ejemploIva} onChange={(e) => setEjemploIva(Number(e.target.value))}>
+                <option value={10}>10 %</option>
+                <option value={5}>5 %</option>
+                <option value={0}>Exenta</option>
+              </select>
+            </div>
           </div>
           <table className="data-table">
             <thead><tr><th>Paso</th>{CLAVES_PRECIO.map((k) => <th key={k} style={{ textAlign: "right" }}>{TIPOS_CLIENTE[k]}</th>)}</tr></thead>
             <tbody>
-              <tr><td>Costo</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(costoEj)}</td>)}</tr>
-              <tr><td>+ Gastos fijos ({p.gastosFijosPct} %)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos)}</td>)}</tr>
-              <tr><td>+ Margen del tipo de cliente</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastos * (1 + p.margenes[k] / 100))} <small>({p.margenes[k]} %)</small></td>)}</tr>
-              <tr style={{ fontWeight: 700 }}><td>= Precio final (IVA incluido)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{ejemplo ? nfRep(ejemplo[k]) : "—"}</td>)}</tr>
+              <tr><td>Costo de compra (IVA incluido)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(costoEj)}</td>)}</tr>
+              <tr><td>Costo a usar ({ejemploIva === 0 ? "exenta" : "IVA " + ejemploIva + " %"}: solo el cliente final lo lleva)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(baseEj(k))}</td>)}</tr>
+              <tr><td>+ Gastos fijos ({p.gastosFijosPct} %)</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastosEj(k))}</td>)}</tr>
+              <tr><td>+ Margen del tipo de cliente</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{nfRep(conGastosEj(k) * (1 + p.margenes[k] / 100))} <small>({p.margenes[k]} %)</small></td>)}</tr>
+              <tr style={{ fontWeight: 700 }}><td>= Precio de venta</td>{CLAVES_PRECIO.map((k) => <td key={k} style={{ textAlign: "right" }}>{ejemplo ? nfRep(ejemplo[k]) : "—"}{k === "final" ? <small style={{ fontWeight: 400 }}> con IVA</small> : <small style={{ fontWeight: 400 }}> sin IVA</small>}</td>)}</tr>
             </tbody>
           </table>
         </div>
@@ -1619,15 +1642,15 @@ function ProductoFormModal({ initial, params, marcas, lineas, categorias, onClos
               <input type="number" min="0" step="1" value={costo} onChange={(e) => setCosto(e.target.value)}
                 placeholder="Se actualiza solo con cada recepción de mercadería" />
               <p style={{ fontSize: 11.5, color: "var(--color-text-faint)", margin: "4px 0 0" }}>
-                Los precios se calculan solos: costo + gastos fijos ({params.gastosFijosPct} %) + margen del tipo de cliente (el costo ya incluye el IVA).
+                Los precios se calculan solos: costo + gastos fijos ({params.gastosFijosPct} %) + margen del tipo de cliente. El cliente final paga con IVA; los revendedores, sin IVA (se descuenta el IVA del costo).
               </p>
             </div>
             {CLAVES_PRECIO.map((k) => {
               const valor = precioMostrado(k);
-              const efec = auto && valor !== "" ? margenEfectivo(Number(valor), Number(costo), Number(tasaIva), params) : null;
+              const efec = auto && valor !== "" ? margenEfectivo(Number(valor), Number(costo), Number(tasaIva), params, k) : null;
               return (
                 <div className="field" key={k}>
-                  <label>Precio {TIPOS_CLIENTE[k].toLowerCase()} (Gs., con IVA)</label>
+                  <label>Precio {TIPOS_CLIENTE[k].toLowerCase()} (Gs., {k === "final" ? "con IVA" : "sin IVA"})</label>
                   <input type="number" min="0" step="1" value={valor} onChange={(e) => cambiarPrecio(k, e.target.value)} />
                   {auto && manual[k] ? (
                     <div style={{ fontSize: 12, margin: "6px 0 0", padding: "6px 10px", background: "#fff4d6", border: "1px solid #e8d08a", borderRadius: "var(--radius)" }}>
