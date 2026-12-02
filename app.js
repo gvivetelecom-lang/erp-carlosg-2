@@ -9924,5 +9924,28 @@ function App() {
   return <AppShell firebaseUser={firebaseUser} />;
 }
 
+/* v0.28.1 — Tablas que entran en pantalla: las celdas con texto largo (nombres de
+   producto, observaciones, etc.) pueden partirse en varias líneas; las cortas
+   (números, fechas, códigos) siguen en una sola línea. Funciona para todas las
+   tablas del sistema sin tocar cada página. */
+(function ajustarTablasLargas() {
+  let pendiente = false;
+  const marcar = () => {
+    pendiente = false;
+    document.querySelectorAll(".data-table tbody td").forEach((td) => {
+      if (td.querySelector("input, select, textarea, button")) return;
+      const largo = (td.textContent || "").trim().length > 14;
+      if (td.classList.contains("wrap") !== largo) td.classList.toggle("wrap", largo);
+    });
+  };
+  const programar = () => {
+    if (pendiente) return;
+    pendiente = true;
+    requestAnimationFrame(marcar);
+  };
+  new MutationObserver(programar).observe(document.body, { childList: true, subtree: true, characterData: true });
+  programar();
+})();
+
 const root = ReactDOM.createRoot(document.getElementById("root"));
 root.render(<App />);

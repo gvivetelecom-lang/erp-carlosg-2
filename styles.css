@@ -1079,3 +1079,16 @@ table.data-table { font-size: 13.5px; font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* v0.28.1 — Celdas con texto largo: se parten en líneas en vez de ensanchar la tabla. */
+.data-table td.wrap { white-space: normal; min-width: 90px; max-width: 240px; line-height: 1.4; }
+
+/* v0.28.1 — Tablas con muchas columnas: encabezados que se parten en dos líneas
+   y espaciado lateral más justo, para que entren en pantallas de notebook. */
+.data-table th { white-space: normal; line-height: 1.25; vertical-align: bottom; padding-left: 10px; padding-right: 10px; }
+.data-table td { padding-left: 10px; padding-right: 10px; }
+.data-table th:first-child, .data-table td:first-child { padding-left: 14px; }
+table.data-table { font-size: 13px; }
+.data-table th, .data-table td { padding-left: 8px; padding-right: 8px; }
+.data-table th:first-child, .data-table td:first-child { padding-left: 14px; }
+.data-table th:last-child, .data-table td:last-child { padding-right: 14px; }

@@ -3,6 +3,18 @@
 Versionado semántico informal: patch para correcciones, minor para
 nuevas funcionalidades (sección 17.2 de la especificación funcional).
 
+## [0.28.1] — Las tablas entran en pantalla
+
+### Corregido
+- Informe de stock y el resto de las tablas del sistema: los textos largos
+  (nombres de producto, condiciones de pago, observaciones) ahora se parten
+  en varias líneas en lugar de ensanchar la tabla, así las columnas de
+  números (stock, costo, valor) entran en la pantalla sin cortarse.
+- Los números, fechas y códigos siguen en una sola línea.
+- Encabezados que se parten en dos líneas y espaciado lateral más justo.
+- La lista de Productos (15 columnas) sigue pudiendo desplazarse de costado; la columna de botones queda fija.
+- Solo cambian app.js y styles.css; no cambia firestore.rules.
+
 ## [0.28.0] — Rediseño visual con la paleta del logo
 
 ### Cambiado (solo apariencia; la lógica no se toca)
